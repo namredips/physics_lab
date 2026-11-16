@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Physics Lab — Cosmic Universe Simulator</title>
+<meta name="description" content="An interactive N-body gravity simulator: build solar systems, collide galaxies, and feed black holes in your browser.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%23070a10'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23ffb454'/%3E%3Cellipse cx='16' cy='16' rx='13' ry='4.5' fill='none' stroke='%2357d7c5' stroke-width='1.6' transform='rotate(-18 16 16)'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="src/style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script>
+  // Error surfacing, installed before anything else so a failed module
+  // load never leaves a silent black page.
+  function __labShowError(msg) {
+    var box = document.getElementById('errbox');
+    if (box) {
+      box.textContent = 'Error: ' + msg;
+      box.hidden = false;
+      box.classList.add('show');
+    }
+    var load = document.getElementById('loading');
+    if (load && !load.classList.contains('done')) {
+      load.innerHTML = '<p>Something went wrong while preparing the universe.</p>' +
+        '<p>' + String(msg).replace(/</g, '&lt;') + '</p>';
+    }
+  }
+  window.addEventListener('error', function (e) {
+    if (e && e.message) __labShowError(e.message);
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    var r = e && e.reason;
+    __labShowError(r && r.message ? r.message : String(r));
+  });
+</script>
+</head>
+<body>
+
+<canvas id="scene" aria-label="3D universe view"></canvas>
+<div id="labels" aria-hidden="true"></div>
+
+<header>
+  <h1><span class="accent">Physics</span> Lab</h1>
+  <div class="stats" role="status" aria-label="Simulation statistics">
+    <div class="stat"><span class="stat-label">Bodies</span><span id="stat-bodies">0</span></div>
+    <div class="stat"><span class="stat-label">Total mass</span><span id="stat-mass">0</span></div>
+    <div class="stat"><span class="stat-label">Energy</span><span id="stat-energy">—</span></div>
+    <div class="stat"><span class="stat-label">FPS</span><span id="stat-fps">—</span></div>
+    <div class="stat"><span class="stat-label">Sim time</span><span id="stat-time">0 d</span></div>
+  </div>
+  <div class="header-actions">
+    <button type="button" id="btn-pause" aria-pressed="false" title="Pause (Space)"><span class="btn-label">Pause</span></button>
+    <button type="button" id="btn-step" title="Advance one step while paused">Step</button>
+    <button type="button" id="btn-reset-view" title="Reset camera to frame the whole universe">Reset view</button>
+    <button type="button" id="btn-audio" aria-pressed="false" title="Toggle ambient audio">Audio</button>
+    <button type="button" id="btn-gallery-open" title="Open the image gallery (G)">Gallery</button>
+    <button type="button" id="btn-save" title="Save this universe to the browser">Save</button>
+    <button type="button" id="btn-load" title="Load the saved universe">Load</button>
+    <button type="button" id="btn-help" title="Help (H)">Help</button>
+  </div>
+</header>
+
+<aside class="panel panel-left" aria-label="Build panel">
+  <div class="panel-sect">
+    <h2>New body</h2>
+    <div id="type-cards"></div>
+    <label for="in-name">Name</label>
+    <input type="text" id="in-name" placeholder="Auto-named if blank" maxlength="40">
+    <div class="field-row">
+      <div><label for="in-mass">Mass</label><input type="number" id="in-mass" min="0.001" step="any" value="3"></div>
+      <div><label for="in-radius">Radius</label><input type="number" id="in-radius" min="0.2" step="any" value="4.5"></div>
+    </div>
+    <label for="in-temp">Temperature (K)</label>
+    <input type="number" id="in-temp" min="0" step="any" value="288">
+    <label class="check"><input type="checkbox" id="in-auto-orbit"> Auto-orbit (circular orbit around the heaviest body)</label>
+    <div class="btn-row">
+      <button type="button" class="btn primary" id="btn-place" aria-pressed="false">Place in scene</button>
+      <button type="button" class="btn" id="btn-spawn-orbit">Spawn on orbit</button>
+    </div>
+    <p class="hint">In place mode: move to preview, drag to set velocity, release to spawn. Esc cancels.</p>
+  </div>
+  <div class="panel-sect">
+    <h2>Presets</h2>
+    <div id="preset-list"></div>
+  </div>
+  <div class="panel-sect">
+    <h2>Challenges</h2>
+    <div id="challenge-list"></div>
+    <div id="challenge-status"></div>
+  </div>
+</aside>
+
+<aside class="panel panel-right" aria-label="Inspector and physics panel">
+  <div class="panel-sect">
+    <h2>Inspector</h2>
+    <div id="insp"></div>
+    <div class="btn-row">
+      <button type="button" class="btn" id="btn-follow" aria-pressed="false" disabled>Follow</button>
+      <button type="button" class="btn" id="btn-focus" disabled>Focus</button>
+      <button type="button" class="btn danger" id="btn-delete" disabled>Delete</button>
+    </div>
+  </div>
+  <div class="panel-sect">
+    <h2>Physics</h2>
+    <div class="slider-row">
+      <label for="in-G">Gravity (G) <output id="in-G-val" for="in-G">G = 60</output></label>
+      <input type="range" id="in-G" min="5" max="200" step="1" value="60">
+    </div>
+    <div class="slider-row">
+      <label for="in-soft">Softening <output id="in-soft-val" for="in-soft">Softening 2</output></label>
+      <input type="range" id="in-soft" min="0" max="5" step="0.05" value="2">
+    </div>
+    <div class="slider-row">
+      <label for="in-theta">Barnes–Hut θ <output id="in-theta-val" for="in-theta">θ 0.7</output></label>
+      <input type="range" id="in-theta" min="0.1" max="1.5" step="0.05" value="0.7">
+    </div>
+    <div class="slider-row">
+      <label for="in-timescale">Simulation speed <output id="in-timescale-val" for="in-timescale">Speed 1×</output></label>
+      <input type="range" id="in-timescale" min="0" max="4" step="0.05" value="1">
+    </div>
+  </div>
+  <div class="panel-sect">
+    <h2>View</h2>
+    <label class="check"><input type="checkbox" id="tg-trails" checked> Orbit trails</label>
+    <label class="check"><input type="checkbox" id="tg-labels" checked> Body labels</label>
+    <label class="check"><input type="checkbox" id="tg-nebula" checked> Nebula backdrop</label>
+    <label class="check"><input type="checkbox" id="tg-bloom" checked> Bloom glow</label>
+    <label class="check"><input type="checkbox" id="tg-bh" checked> Full black-hole detail</label>
+  </div>
+  <div class="panel-sect">
+    <h2>Real objects</h2>
+    <p class="hint">From the catalog — click to spawn on an orbit.</p>
+    <div id="catalog-list"></div>
+  </div>
+  <div class="panel-sect">
+    <h2>Did you know?</h2>
+    <div id="fact-box"></div>
+  </div>
+</aside>
+
+<nav class="bottom-bar tours" aria-label="Guided tours">
+  <span class="bar-label">Tours</span>
+  <button type="button" class="tour-btn" data-tour="solar">Solar System</button>
+  <button type="button" class="tour-btn" data-tour="blackhole">Black Hole</button>
+  <button type="button" class="tour-btn" data-tour="galaxy">Galaxy Collision</button>
+  <button type="button" class="tour-btn" data-tour="deepfield">Deep Field</button>
+</nav>
+<div id="tour-caption" role="status"></div>
+<div id="toast" role="status"></div>
+
+<div id="gallery-modal" class="modal" role="dialog" aria-modal="true" aria-hidden="true" aria-label="Image gallery">
+  <div class="modal-card">
+    <div class="modal-head"><h2>Gallery — real space images</h2>
+      <button type="button" class="modal-close" data-close aria-label="Close gallery">&times;</button></div>
+    <div id="gallery-grid"></div>
+    <div id="gallery-view"></div>
+  </div>
+</div>
+
+<div id="help-modal" class="modal" role="dialog" aria-modal="true" aria-hidden="true" aria-label="Help"></div>
+
+<div id="errbox" hidden role="alert"></div>
+
+<div id="loading"><div class="spinner" aria-hidden="true"></div><p>Preparing the universe…</p></div>
+
+<script type="module">
+import { createEngine } from './src/engine.js';
+import { createRenderer } from './src/renderer.js';
+import { CATALOG } from './src/catalog.js';
+import { initUI } from './src/ui.js';
+
+const engine = createEngine();
+// ui.js discovers presets from engine.presetNames; the engine does not
+// expose it, so publish the real names (engine.js PRESETS keys) here to
+// keep the preset buttons from falling back to wrong names.
+engine.presetNames = ['solar', 'binary', 'blackHole', 'galaxyCollision',
+  'threeBody', 'earthMoon', 'cometShower'];
+// ui.js calls engine.spawnGalaxy(centerArray, spec); the engine signature
+// is spawnGalaxy(cx, cy, cz, opts). Translate at this one seam; engine
+// presets call the internal function, so they are unaffected.
+const rawSpawnGalaxy = engine.spawnGalaxy;
+engine.spawnGalaxy = function (a, b, c, d) {
+  if (Array.isArray(a)) {
+    const spec = b || {};
+    return rawSpawnGalaxy(a[0] || 0, a[1] || 0, a[2] || 0, {
+      name: spec.name || 'Galactic Core',
+      mass: Number.isFinite(spec.mass) ? spec.mass : 6000,
+      radius: 160, n: 1500, tilt: 0.6, vel: [0, 0, 0],
+    });
+  }
+  return rawSpawnGalaxy(a, b, c, d);
+};
+
+const canvas = document.getElementById('scene');
+const labelsEl = document.getElementById('labels');
+const renderer = createRenderer(canvas, engine, labelsEl);
+// ui.js feature-detects setSelected / setNebula; the renderer exposes a
+// selectedId property and setNebulaEnabled. Bridge both names.
+renderer.setSelected = function (v) {
+  renderer.selectedId = v == null ? null : (typeof v === 'object' ? v.id : v);
+};
+renderer.setNebula = function (v) { renderer.setNebulaEnabled(v); };
+
+engine.loadPreset('solar');
+const ui = initUI(engine, renderer, CATALOG);
+
+// The bootstrap owns the one animation loop: step physics when the UI says
+// the sim is running (ui.js steps only for its Step button), then update
+// the renderer, which syncs bodies, dust, trails, labels, and renders.
+let last = performance.now();
+let firstFrame = true;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+  last = now;
+  if (ui.isRunning()) engine.step(dt * ui.getTimescale());
+  renderer.update(dt);
+  if (firstFrame) {
+    firstFrame = false;
+    const load = document.getElementById('loading');
+    if (load) {
+      load.classList.add('done');
+      setTimeout(() => load.classList.add('hidden'), 450);
+    }
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

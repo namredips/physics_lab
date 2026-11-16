@@ -1,0 +1,11 @@
+{
+  "name": "physics-lab",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Physics Lab — an interactive cosmic-universe N-body simulator in the browser (three.js, no build step).",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test tests/engine.test.mjs"
+  }
+}
