@@ -47,6 +47,10 @@
 
 <header>
   <h1><span class="accent">Physics</span> Lab</h1>
+  <div class="mode-switch" role="group" aria-label="Mode">
+    <button type="button" id="mode-learn" class="mode-btn" aria-pressed="true" title="Learn mode — guided labs, live equations, telemetry (M)">Learn</button>
+    <button type="button" id="mode-sandbox" class="mode-btn" aria-pressed="false" title="Sandbox mode — free play (M)">Sandbox</button>
+  </div>
   <div class="stats" role="status" aria-label="Simulation statistics">
     <div class="stat"><span class="stat-label">Bodies</span><span id="stat-bodies">0</span></div>
     <div class="stat"><span class="stat-label">Total mass</span><span id="stat-mass">0</span></div>
@@ -62,11 +66,46 @@
     <button type="button" id="btn-gallery-open" title="Open the image gallery (G)">Gallery</button>
     <button type="button" id="btn-save" title="Save this universe to the browser">Save</button>
     <button type="button" id="btn-load" title="Load the saved universe">Load</button>
+    <button type="button" id="btn-share" title="Copy a share link with this experiment in the URL">Share URL</button>
     <button type="button" id="btn-help" title="Help (H)">Help</button>
   </div>
 </header>
 
 <aside class="panel panel-left" aria-label="Build panel">
+  <details id="lab-sect" class="learn-only" open>
+    <summary class="sect-summary">Guided Labs <span id="mastery-count" class="mastery-count" role="status">0 / 7 labs mastered</span></summary>
+    <div id="lab-list" class="lab-list" aria-label="Guided labs"></div>
+    <div id="lab-card" class="lab-card" hidden aria-label="Active lab">
+      <div class="lab-card-head">
+        <div>
+          <h3 id="lab-title">Lab</h3>
+          <p id="lab-concept" class="hint"></p>
+        </div>
+        <button type="button" id="btn-lab-close" class="btn" aria-label="Close lab">Close</button>
+      </div>
+      <p id="lab-phase" class="lab-phase" role="status">Phase: Predict</p>
+      <div id="lab-predict"></div>
+      <div id="lab-continue-row" class="btn-row">
+        <button type="button" id="btn-lab-continue" class="btn primary" disabled>Continue — lock prediction &amp; run</button>
+      </div>
+      <div id="lab-criteria" aria-label="Lab checks"></div>
+      <div id="lab-progress"></div>
+      <div id="lab-actions" class="lab-actions" aria-label="Lab actions"></div>
+      <div id="lab-debrief" class="lab-debrief" hidden></div>
+    </div>
+    <p class="hint">Keys <kbd>1</kbd>–<kbd>7</kbd> open labs in Learn mode. Each lab: Predict → Experiment → Measure → Discover.</p>
+  </details>
+  <div class="panel-sect learn-only" id="rewind-sect">
+    <h2>Rewind &amp; Checkpoints</h2>
+    <div class="btn-row">
+      <button type="button" id="btn-rewind" class="btn" title="Step back one snapshot (R)">Rewind</button>
+      <button type="button" id="btn-checkpoint" class="btn" title="Save a named checkpoint (C)">Checkpoint</button>
+    </div>
+    <label for="rewind-slider">Timeline</label>
+    <input type="range" id="rewind-slider" min="0" max="0" step="1" value="0">
+    <p id="rewind-label" class="hint" role="status">No snapshots yet</p>
+    <div id="checkpoint-list" class="checkpoint-list"></div>
+  </div>
   <div class="panel-sect">
     <h2>New body</h2>
     <div id="type-cards"></div>
@@ -105,6 +144,9 @@
       <button type="button" class="btn" id="btn-focus" disabled>Focus</button>
       <button type="button" class="btn danger" id="btn-delete" disabled>Delete</button>
     </div>
+    <div id="equation-inspector" class="learn-only" aria-label="Live equations for the selected body">
+      <p class="hint">Select a body to see live numbers substituted into its physics.</p>
+    </div>
   </div>
   <div class="panel-sect">
     <h2>Physics</h2>
@@ -132,6 +174,16 @@
     <label class="check"><input type="checkbox" id="tg-nebula" checked> Nebula backdrop</label>
     <label class="check"><input type="checkbox" id="tg-bloom" checked> Bloom glow</label>
     <label class="check"><input type="checkbox" id="tg-bh" checked> Full black-hole detail</label>
+    <fieldset class="learn-only view-learn-fieldset">
+      <legend>Learning overlays</legend>
+      <label class="check"><input type="checkbox" id="tg-vectors"> Vectors</label>
+      <label class="check"><input type="checkbox" id="tg-gravity-well"> Gravity Well</label>
+      <label class="check"><input type="checkbox" id="tg-kepler-areas"> Kepler Areas</label>
+      <label class="check"><input type="checkbox" id="tg-stability"> Stability Zones</label>
+      <label class="check"><input type="checkbox" id="tg-launch-preview"> Launch Preview</label>
+      <label class="check"><input type="checkbox" id="tg-shadow-twin"> Shadow Twin</label>
+      <p class="hint">Launch Preview: drag in the scene to aim — the ghost arc shows bound / escape / impact live. Release spawns the body.</p>
+    </fieldset>
   </div>
   <div class="panel-sect">
     <h2>Real objects</h2>
@@ -143,6 +195,25 @@
     <div id="fact-box"></div>
   </div>
 </aside>
+
+<section id="telemetry-panel" class="telemetry-dock learn-only" aria-label="Telemetry">
+  <details id="telemetry-details" open>
+    <summary class="sect-summary">Telemetry</summary>
+    <div id="telemetry-tabs" class="telemetry-tabs" role="tablist" aria-label="Telemetry plots"></div>
+    <p id="telemetry-status" class="hint telemetry-status" role="status">Waiting for samples…</p>
+    <div class="telemetry-plots">
+      <canvas id="plot-energy" class="telemetry-canvas" aria-label="Energy conservation plot"></canvas>
+      <canvas id="plot-speed-radius" class="telemetry-canvas" hidden aria-label="Orbit speed and radius plot"></canvas>
+      <canvas id="plot-kepler" class="telemetry-canvas" hidden aria-label="Kepler third law plot"></canvas>
+      <canvas id="plot-chaos" class="telemetry-canvas" hidden aria-label="Chaos divergence plot"></canvas>
+    </div>
+    <div class="btn-row">
+      <button type="button" id="btn-telemetry-csv" class="btn">Download CSV</button>
+      <button type="button" id="btn-telemetry-json" class="btn">Download JSON</button>
+    </div>
+  </details>
+</section>
+<div id="learn-live" class="sr-only" role="status" aria-live="polite"></div>
 
 <nav class="bottom-bar tours" aria-label="Guided tours">
   <span class="bar-label">Tours</span>
@@ -174,6 +245,11 @@ import { createEngine } from './src/engine.js';
 import { createRenderer } from './src/renderer.js';
 import { CATALOG } from './src/catalog.js';
 import { initUI } from './src/ui.js';
+import { createOverlays } from './src/overlays.js';
+import { createTelemetry } from './src/telemetry.js';
+import { createMasteryStore } from './src/curriculum.js';
+import { createSnapshotRing, createShadowTwin } from './src/physics-analytics.js';
+import { initLearnUI } from './src/learn-ui.js';
 
 const engine = createEngine();
 // ui.js discovers presets from engine.presetNames; the engine does not
@@ -209,6 +285,90 @@ renderer.setNebula = function (v) { renderer.setNebulaEnabled(v); };
 
 engine.loadPreset('solar');
 const ui = initUI(engine, renderer, CATALOG);
+
+// ---- Learning layer (Learn mode) -------------------------------------------
+// Overlays mount into the renderer scene and stay OFF until a View toggle
+// or a lab hint enables them. Telemetry samples whatever is selected. The
+// snapshot ring captures every sim-second for Rewind/Checkpoints. The
+// Shadow Twin is a perturbed second engine advanced only via engine.onStep
+// (installed in learn-ui) — it never steps the live engine.
+let overlays = null;
+try {
+  overlays = createOverlays(renderer, engine, canvas, {
+    dragLaunchEnabled: true,
+    onLaunch(pos, vel) {
+      // Place-mode drag release spawns through the existing ui path: add
+      // the dragged body with the left-panel defaults, then select it.
+      try {
+        const typeEl = document.querySelector('.type-card.active');
+        const type = (ui.state && ui.state.selectedType) || 'planet';
+        const d = { planet: { mass: 3, radius: 4.5, temperature: 288, color: 0x2a9d8f } }[type]
+          || { mass: 3, radius: 4.5, temperature: 288, color: 0x2a9d8f };
+        void typeEl;
+        const massEl = document.getElementById('in-mass');
+        const radiusEl = document.getElementById('in-radius');
+        const tempEl = document.getElementById('in-temp');
+        const nameEl = document.getElementById('in-name');
+        const num = (el, fallback) => {
+          const v = el ? parseFloat(el.value) : NaN;
+          return Number.isFinite(v) ? v : fallback;
+        };
+        const body = engine.addBody({
+          type,
+          name: nameEl && nameEl.value ? nameEl.value.trim() : undefined,
+          mass: Math.max(0.001, num(massEl, d.mass)),
+          radius: Math.min(200, Math.max(0.2, num(radiusEl, d.radius))),
+          temperature: num(tempEl, d.temperature),
+          color: d.color,
+          pos: pos.slice(),
+          vel: vel.slice(),
+        });
+        if (body && typeof ui.select === 'function') ui.select(body);
+        renderer.selectedId = body ? body.id : renderer.selectedId;
+      } catch (_) { /* spawn failures never break the frame loop */ }
+    },
+  });
+} catch (err) {
+  console.warn('Overlays unavailable:', err);
+}
+
+let twin = null;
+try { twin = createShadowTwin(engine); } catch (err) { console.warn('Shadow twin unavailable:', err); }
+
+let telemetry = null;
+try {
+  telemetry = createTelemetry(engine, {
+    energy: document.getElementById('plot-energy'),
+    'speed-radius': document.getElementById('plot-speed-radius'),
+    kepler: document.getElementById('plot-kepler'),
+    chaos: document.getElementById('plot-chaos'),
+  }, {
+    getSelectedBody: () => {
+      const id = renderer.selectedId != null && renderer.selectedId !== ''
+        ? renderer.selectedId
+        : (ui.state ? ui.state.selectedId : null);
+      if (id == null) return null;
+      return engine.bodies.find((b) => b && String(b.id) === String(id)) || null;
+    },
+    getDivergence: () => {
+      try {
+        if (!twin || !twin.isActive || !twin.isActive()) return null;
+        const d = twin.divergence();
+        return d && Number.isFinite(d.rms) ? d.rms : null;
+      } catch (_) { return null; }
+    },
+  });
+} catch (err) {
+  console.warn('Telemetry unavailable:', err);
+}
+
+let ring = null;
+try { ring = createSnapshotRing(engine); } catch (err) { console.warn('Snapshot ring unavailable:', err); }
+
+const mastery = createMasteryStore();
+const learn = initLearnUI({ engine, renderer, ui, overlays, telemetry, twin, ring, mastery });
+// Expose for debugging / smoke checks; harmless in production.
+window.__learn = learn;
 
 // The bootstrap owns the one animation loop: step physics when the UI says
 // the sim is running (ui.js steps only for its Step button), then update

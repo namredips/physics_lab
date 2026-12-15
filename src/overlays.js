@@ -397,13 +397,31 @@ export function ghostOutcomeColor(outcome) {
  * centre distance, apoapsis = local maximum). Returns indices into points,
  * or null if degenerate.
  */
+/**
+ * Normalize a prediction point list to an array of [x, y, z] triples.
+ * The real analytics predictor stores a FLAT xyz array (points[i*3+k]);
+ * the overlays fallback predictor stores triples. Both must draw.
+ */
+export function normalizePredictionPoints(points) {
+  if (!Array.isArray(points) || points.length < 2) return [];
+  if (Array.isArray(points[0])) {
+    return points.filter((p) => Array.isArray(p) && p.length >= 3
+      && Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2]));
+  }
+  const out = [];
+  for (let i = 0; i + 2 < points.length; i += 3) {
+    const x = points[i], y = points[i + 1], z = points[i + 2];
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) out.push([x, y, z]);
+  }
+  return out;
+}
+
 export function findApsides(points, center = [0, 0, 0]) {
-  const pts = Array.isArray(points) ? points : [];
+  const pts = normalizePredictionPoints(points);
   if (pts.length < 3) return null;
   let minI = -1, maxI = -1, minR = Infinity, maxR = -Infinity;
   for (let i = 0; i < pts.length; i++) {
     const p = pts[i];
-    if (!p || p.length < 3) continue;
     const r = Math.hypot((p[0] || 0) - (center[0] || 0), (p[1] || 0) - (center[1] || 0), (p[2] || 0) - (center[2] || 0));
     if (r < minR) { minR = r; minI = i; }
     if (r > maxR) { maxR = r; maxI = i; }
@@ -1235,22 +1253,40 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
     ghostLastCompute = simClock;
     ghostPredDirty = false;
     const bodies = engineBodies(engine);
-    let pred;
-    try {
-      pred = predictTrajectory({
-        bodies,
-        launchPos: ghostLaunch.pos.slice(),
-        launchVel: ghostLaunch.vel.slice(),
-        G: engineG(engine),
-        softening: engineSoftening(engine),
-        testMass: 0,
-        testRadius: ghostLaunch.testRadius || 0,
-        maxPoints: MAX_GHOST_POINTS,
-      });
-    } catch (_) { pred = null; }
-    if (!pred || !Array.isArray(pred.points) || pred.points.length < 2) {
-      // Analytics stub fallback: straight-line ray along the launch velocity.
-      pred = fallbackGhostPrediction(bodies, ghostLaunch.pos, ghostLaunch.vel);
+    // A launch point coincident with a live body (e.g. a place-mode drag
+    // started on top of a planet, or a test launch from a star's centre)
+    // cannot be represented by the real predictor: it registers an instant
+    // impact with zero steps. Route those launches through the dominant-
+    // body fallback, which classifies by specific energy and still draws a
+    // trajectory arc.
+    const lp = ghostLaunch.pos;
+    const coincident = bodies.some(
+      (b) => b && b.pos && b.pos[0] === lp[0] && b.pos[1] === lp[1] && b.pos[2] === lp[2],
+    );
+    const simBodies = bodies.filter(
+      (b) => !(b && b.pos && b.pos[0] === lp[0] && b.pos[1] === lp[1] && b.pos[2] === lp[2]),
+    );
+    let pred = null;
+    if (!coincident) {
+      try {
+        pred = predictTrajectory({
+          bodies,
+          launchPos: ghostLaunch.pos.slice(),
+          launchVel: ghostLaunch.vel.slice(),
+          G: engineG(engine),
+          softening: engineSoftening(engine),
+          testMass: 0,
+          testRadius: ghostLaunch.testRadius || 0,
+          maxPoints: MAX_GHOST_POINTS,
+        });
+      } catch (_) { pred = null; }
+      if (!pred || !Array.isArray(pred.points) || pred.points.length < 2 || normalizePredictionPoints(pred.points).length < 2) {
+        pred = null;
+      }
+    }
+    if (!pred) {
+      // Analytics stub fallback (or coincident launch): dominant-body arc.
+      pred = fallbackGhostPrediction(simBodies, ghostLaunch.pos, ghostLaunch.vel);
     }
     ghostPrediction = pred;
     return pred;
@@ -1262,6 +1298,10 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
     const G = engineG(engine);
     const soft = engineSoftening(engine);
     const dom = resolveDominant(engine);
+    const lp = launchPos;
+    const simBodies = bodies.filter(
+      (b) => !(b && b.pos && b.pos[0] === lp[0] && b.pos[1] === lp[1] && b.pos[2] === lp[2]),
+    );
     const pts = [];
     const p = launchPos.slice();
     const v = launchVel.slice();
@@ -1287,12 +1327,15 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
       pts.push([p[0], p[1], p[2]]);
       const r = dom ? Math.hypot(p[0] - dom.pos[0], p[1] - dom.pos[1], p[2] - dom.pos[2]) : 0;
       if (dom && r > 5000) break;
-      if (!bodies.length) break;
+      if (!simBodies.length) break;
     }
-    // Energy classification against dominant body.
+    // Energy classification against dominant body. If the launch point is
+    // coincident with the dominant body the specific energy blows up, so
+    // classify from a point just outside the dominant body instead.
     let cls = 'bound';
     if (dom && dom.pos) {
-      const r = Math.hypot(launchPos[0] - dom.pos[0], launchPos[1] - dom.pos[1], launchPos[2] - dom.pos[2]);
+      const r0 = Math.hypot(launchPos[0] - dom.pos[0], launchPos[1] - dom.pos[1], launchPos[2] - dom.pos[2]);
+      const r = r0 > 1e-6 ? r0 : Math.max((dom.radius || 1) * (dom.type === 'blackhole' ? 3 : 1.5), 1);
       const vrel = Math.hypot(launchVel[0] - (dom.vel?.[0] || 0), launchVel[1] - (dom.vel?.[1] || 0), launchVel[2] - (dom.vel?.[2] || 0));
       const eps = 0.5 * vrel * vrel - (G * dom.mass) / Math.max(1e-6, r);
       if (eps >= 0) cls = 'escape';
@@ -1347,10 +1390,12 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
     const outcome = classifyGhostOutcome(pred);
     ghostDrawnOutcome = outcome;
     ghostMat.color.copy(ghostOutcomeColors[outcome] || ghostOutcomeColors.none);
-    const stride = Math.max(1, Math.ceil(pred.points.length / MAX_GHOST_POINTS));
+    // Analytics stores flat xyz points; the fallback stores triples.
+    const allPts = normalizePredictionPoints(pred.points);
+    const stride = Math.max(1, Math.ceil(allPts.length / MAX_GHOST_POINTS));
     const pts = [];
-    for (let i = 0; i < pred.points.length; i += stride) pts.push(pred.points[i]);
-    if (pts[pts.length - 1] !== pred.points[pred.points.length - 1]) pts.push(pred.points[pred.points.length - 1]);
+    for (let i = 0; i < allPts.length; i += stride) pts.push(allPts[i]);
+    if (pts[pts.length - 1] !== allPts[allPts.length - 1]) pts.push(allPts[allPts.length - 1]);
     const { next, segments } = writeDashedPolyline(pts, ghostPositions, 0, 2);
     ghostGeo.setDrawRange(0, segments * 2);
     ghostGeo.attributes.position.needsUpdate = true;
