@@ -35,6 +35,66 @@ npm start
 This runs `node server.mjs`, a zero-dependency static server. Then open
 <http://localhost:8741/> in a browser.
 
+Run the test suite (engine, analytics, overlays, curriculum, telemetry,
+integration) with:
+
+```sh
+npm test
+```
+
+## Learning Mode
+
+The page opens in **Learn mode** (the header switcher toggles
+**Learn / Sandbox**, or press `M`). Sandbox is the original free-play
+surface, unchanged; Learn adds four instruments around it:
+
+- **Guided Labs** (left panel, collapsible) — seven labs in teaching order,
+  each Predict → Experiment → Measure → Discover: Kepler's Laws, Escape
+  Velocity, Gravity Assist (Slingshot), Tides & the Roche Limit, Binary
+  Barycentre & Lagrange Points, Three-Body Chaos & the Shadow Twin, and
+  Black Hole & the Photon Sphere. Opening a lab pauses the sim behind a
+  prediction question; lock a choice, press **Continue**, then work the
+  lab action buttons (relaunch / lower / nudge / tighten…) while the
+  live checkmarks tick off. Finishing all checks shows the debrief
+  takeaways and records mastery (`0 / 7 labs mastered` in the drawer
+  header, persisted in the browser). Keys `1`–`7` open labs directly.
+- **Live Equation Card** (inside the Inspector) — for the selected body,
+  real numbers substituted into Newton's gravity, circular speed, orbital
+  energy, Kepler's third law, and a speed-ratio check, each with units
+  and a one-line intuition. While a lab is active, that lab's own
+  equations append with live values.
+- **Learning overlays** (View → Learning overlays) — **Vectors**
+  (velocity teal / acceleration jet-blue / force amber arrows on the
+  selected body), **Gravity Well** (deformable potential surface),
+  **Kepler Areas** (swept equal-area sectors), **Stability Zones** (Hill
+  sphere, Roche ring, habitable annulus, L1–L5, barycentre), **Launch
+  Preview** (drag in the scene to aim: a dashed ghost arc shows
+  bound/escape/impact live, release spawns the body; also drives the
+  analytic orbit guide for the selected body), and **Shadow Twin**
+  (wireframe ghosts of a perturbed twin universe plus a divergence
+  tether). All overlays are dimmed below the bloom threshold and default
+  off in Sandbox.
+- **Telemetry Dock** (bottom-centre, collapsible) — four live plots,
+  sampled at 4 Hz: Energy conservation (kinetic/potential/total),
+  Orbit Speed × Radius (vs circular/escape references), Kepler's 3rd
+  law (log T² vs a³ with fitted slope/R²), and Chaos divergence
+  (log₁₀ of the Shadow Twin separation). **Download CSV / JSON** exports
+  the current series.
+- **Rewind & Checkpoints** (left panel) — the sim records a snapshot
+  every sim-second; **Rewind** (`R`) or the timeline slider steps back,
+  **Checkpoint** (`C`) saves a named restore point (click a chip to
+  restore). Restoring refuses while a challenge is armed.
+- **Share URL** (header) — encodes the whole experiment (bodies,
+  sliders, toggles, mode, active lab, camera) into the URL hash
+  (`#s=…`), copies the link, and toasts confirmation. Opening a shared
+  link auto-loads the experiment; a malformed hash keeps the current
+  universe with a toast.
+
+Honest-model notes are stated in the labs themselves: the Roche lab
+measures tidal gradients analytically but does not fragment bodies, and
+the photon-sphere lab is Newtonian gravity with a geometric reference
+radius — no relativistic integration is claimed.
+
 ## Controls
 
 - **Camera** — drag to orbit, scroll to zoom, right-drag to pan. The camera
