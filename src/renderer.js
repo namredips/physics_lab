@@ -190,7 +190,9 @@ export function createRenderer(canvas, engine, labelsEl) {
 
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
-  const bloom = new UnrealBloomPass(new THREE.Vector2(960, 540), 0.55, 0.45, 0.72);
+  // PRD bloom defaults (were 0.55 / 0.45 / 0.72). Threshold 0.82 is the
+  // budget every learning overlay colours against (dimmed x0.72).
+  const bloom = new UnrealBloomPass(new THREE.Vector2(960, 540), REDUCED ? 0.6 : 1.15, 0.55, 0.82);
   composer.addPass(bloom);
   composer.addPass(new OutputPass());
   let bloomEnabled = true;
@@ -985,6 +987,72 @@ export function createRenderer(canvas, engine, labelsEl) {
 
   const api = {
     scene, camera, update, renderOnce,
+    /** true when the OS/browser requested reduced motion (frozen drift,
+     *  no twinkle, gentler bloom). Learning layers read this instead of
+     *  re-querying matchMedia so behaviour stays consistent. */
+    reducedMotion: REDUCED,
+    /** Clear every body's trail (rewind / lab resets teleport bodies past
+     *  the automatic >50-unit jump break only sometimes; explicit clear
+     *  is the honest reset). */
+    clearTrails() {
+      for (const e of visuals.values()) {
+        e.trailPts.length = 0;
+        e.trail.geometry.setDrawRange(0, 0);
+        e.trail.visible = false;
+        if (e.label) { /* label position refreshes next update */ }
+      }
+    },
+    /** Apply partial bloom params; returns the applied copy it set. */
+    setBloomParams(params) {
+      const p = params || {};
+      if (Number.isFinite(p.strength)) bloom.strength = p.strength;
+      if (Number.isFinite(p.radius)) bloom.radius = p.radius;
+      if (Number.isFinite(p.threshold)) bloom.threshold = p.threshold;
+      return { strength: bloom.strength, radius: bloom.radius, threshold: bloom.threshold };
+    },
+    /** Read current bloom params plus the enabled flag. */
+    getBloomParams() {
+      return {
+        strength: bloom.strength,
+        radius: bloom.radius,
+        threshold: bloom.threshold,
+        enabled: bloomEnabled,
+      };
+    },
+    /** Toggle OrbitControls. Returns the previous enabled value.
+     *  Overlay drag-to-launch uses this so orbiting is suspended during
+     *  a drag and restored on release. */
+    setControlsEnabled(enabled) {
+      const prev = !!controls.enabled;
+      controls.enabled = !!enabled;
+      return prev;
+    },
+    /** Register a persistent overlay group under this scene. Non-object
+     *  or duplicate registration is a no-op returning the group (or
+     *  null). Callers own deeper disposal; this only mounts. */
+    registerOverlayGroup(group) {
+      if (!group || typeof group !== 'object') return null;
+      let already = false;
+      scene.traverse((o) => { if (o === group) already = true; });
+      if (!already) scene.add(group);
+      return group;
+    },
+    /** Project a world [x,y,z] to canvas pixel coords {x,y,behind}.
+     *  Uses canvas client size; behind=true when the point is outside
+     *  the NDC frustum / behind the camera. Read-only helper for
+     *  overlay labels and leader lines. */
+    projectToScreen(worldPos) {
+      if (!worldPos) return { x: 0, y: 0, behind: true };
+      const w = canvas.clientWidth || window.innerWidth || 1;
+      const h = canvas.clientHeight || window.innerHeight || 1;
+      tmpV1.set(worldPos[0] || 0, worldPos[1] || 0, worldPos[2] || 0).project(camera);
+      const behind = !(tmpV1.z < 1 && Math.abs(tmpV1.x) <= 1 && Math.abs(tmpV1.y) <= 1);
+      return {
+        x: (tmpV1.x * 0.5 + 0.5) * w,
+        y: (-tmpV1.y * 0.5 + 0.5) * h,
+        behind,
+      };
+    },
     setFollow(body) {
       followBody = body || null;
       followPrev = followBody && followBody.pos

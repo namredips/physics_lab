@@ -6,6 +6,91 @@ export function orbitalSpeed(G, M, r) {
   return Math.sqrt((G * M) / r);
 }
 
+// Canonical preset keys, in PRESETS order. createEngine() exposes a mutable
+// copy as engine.presetNames; this frozen module export is read-only.
+export const PRESET_NAMES = Object.freeze([
+  'solar', 'binary', 'galaxyCollision', 'blackHole', 'threeBody', 'earthMoon', 'cometShower',
+]);
+
+/**
+ * Direct pairwise accelerations for duck-typed bodies ({ mass, pos }).
+ * a_i = sum_j G m_j (r_j - r_i) / (|r_j - r_i|^2 + softening^2)^(3/2)
+ * This is the single source of truth for direct gravity: the engine's
+ * internal direct path delegates here, so ghost predictors / shadow twins
+ * integrate identically to the live engine on small systems.
+ *
+ * @param {Array<{mass:number, pos:[number,number,number]}>} bodies
+ * @param {number} G gravitational constant
+ * @param {number} [softening=0] softening length (same units as pos)
+ * @returns {Float64Array} accelerations, length 3*bodies.length, body order
+ */
+export function pairwiseAccelerations(bodies, G, softening = 0) {
+  const list = Array.isArray(bodies) ? bodies : [];
+  const n = list.length;
+  const out = new Float64Array(n * 3);
+  const eps2 = softening * softening;
+  for (let i = 0; i < n; i++) {
+    const bi = list[i];
+    let ax = 0, ay = 0, az = 0;
+    const xi = bi.pos[0], yi = bi.pos[1], zi = bi.pos[2];
+    for (let j = 0; j < n; j++) {
+      if (j === i) continue;
+      const bj = list[j];
+      const dx = bj.pos[0] - xi, dy = bj.pos[1] - yi, dz = bj.pos[2] - zi;
+      const r2 = dx * dx + dy * dy + dz * dz + eps2;
+      const inv = 1 / Math.sqrt(r2);
+      const s = (G * bj.mass) * inv * inv * inv;
+      ax += dx * s; ay += dy * s; az += dz * s;
+    }
+    out[i * 3] = ax; out[i * 3 + 1] = ay; out[i * 3 + 2] = az;
+  }
+  return out;
+}
+
+/**
+ * Deterministic leapfrog (kick-drift-kick) step for a plain body array.
+ * Mutates pos/vel in place and returns the same array reference.
+ * NO collisions, NO merging, NO simTime bookkeeping — callers pass clones
+ * when they must not disturb live state (predictors, shadow twins).
+ * Arithmetic matches engine.step() body integration substep-for-substep.
+ *
+ * @param {Array<{mass:number, pos:number[], vel:number[]}>} bodies cloned bodies
+ * @param {number} dt total step; non-positive dt is a no-op
+ * @param {{G?:number, softening?:number, substeps?:number}} [opts]
+ *        G defaults to 60 (engine default), softening to 0, substeps to 1
+ * @returns {Array} the same bodies array, mutated
+ */
+export function stepBodiesLeapfrog(bodies, dt, opts = {}) {
+  if (!Array.isArray(bodies) || !(dt > 0)) return bodies;
+  const o = opts || {};
+  const G = Number.isFinite(o.G) ? o.G : 60;
+  const softening = Number.isFinite(o.softening) ? o.softening : 0;
+  const substeps = Math.max(1, Math.floor(Number.isFinite(o.substeps) ? o.substeps : 1) || 1);
+  const h = dt / substeps;
+  const hh = h / 2;
+  for (let s = 0; s < substeps; s++) {
+    let acc = pairwiseAccelerations(bodies, G, softening);
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      b.vel[0] += acc[i * 3] * hh; b.vel[1] += acc[i * 3 + 1] * hh; b.vel[2] += acc[i * 3 + 2] * hh;
+    }
+    for (const b of bodies) {
+      b.pos[0] += b.vel[0] * h; b.pos[1] += b.vel[1] * h; b.pos[2] += b.vel[2] * h;
+    }
+    acc = pairwiseAccelerations(bodies, G, softening);
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      b.vel[0] += acc[i * 3] * hh; b.vel[1] += acc[i * 3 + 1] * hh; b.vel[2] += acc[i * 3 + 2] * hh;
+    }
+  }
+  return bodies;
+}
+
+function isFiniteVec3(v) {
+  return Array.isArray(v) && v.length >= 3
+    && Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
+}
+
 const TYPE_COLORS = {
   star: 0xffb35c,
   planet: 0x2a9d8f,
@@ -57,6 +142,7 @@ function rand(a, b) { return a + Math.random() * (b - a); }
 export function createEngine() {
   let nextId = 1;
   const listeners = [];
+  const stepListeners = [];
   let acc = new Float64Array(0);
   let dustAcc = new Float64Array(0);
 
@@ -69,17 +155,45 @@ export function createEngine() {
     useBarnesHut: true,
     substeps: 2,
     simTime: 0,
+    /** The 7 internal PRESETS keys, in order. Mutable copy; index.html
+     *  historically assigned the same value — now set here at creation. */
+    presetNames: PRESET_NAMES.slice(),
     addBody, removeBody, getBody, clear,
     addDust, clearDust,
     step, computeAccelerations,
     totalEnergy, totalMomentum, centerOfMass,
     onEvent, loadPreset, spawnGalaxy,
+    // ---- learning-foundation hooks (additive, backwards compatible) ----
+    onStep, energyBreakdown, getAccelerations,
+    snapshotState, restoreState, getDominantBody,
   };
 
   function emit(ev) {
     for (const fn of listeners.slice()) {
       try { fn(ev); } catch (_) { /* listener errors never break physics */ }
     }
+  }
+
+  function emitStep(info) {
+    for (const fn of stepListeners.slice()) {
+      try { fn(info); } catch (_) { /* listener errors never break physics */ }
+    }
+  }
+
+  /**
+   * Subscribe to successful integrations. fn receives
+   * { dt, simTime, substeps } after each step(dt > 0); dt is the total dt
+   * passed to step(), simTime the post-step sim clock. Returns an
+   * unsubscribe function. Listener errors are swallowed (as in emit()).
+   * step() never gates on a paused flag, so the ui Step button (pause +
+   * step 30x) still fires this hook on every call.
+   */
+  function onStep(fn) {
+    if (typeof fn === 'function') stepListeners.push(fn);
+    return () => {
+      const i = stepListeners.indexOf(fn);
+      if (i >= 0) stepListeners.splice(i, 1);
+    };
   }
 
   function onEvent(fn) {
@@ -139,26 +253,12 @@ export function createEngine() {
 
   // ---- gravity -----------------------------------------------------------
 
+  // Direct O(n^2) path: delegates to the exported pairwiseAccelerations so
+  // analytics/twin code and the live engine share one formula. Writes into
+  // the reusable internal buffer `acc` (same values, same order).
   function directAccelerations() {
-    const bodies = engine.bodies;
-    const n = bodies.length;
-    const G = engine.G;
-    const eps2 = engine.softening * engine.softening;
-    for (let i = 0; i < n; i++) {
-      const bi = bodies[i];
-      let ax = 0, ay = 0, az = 0;
-      const xi = bi.pos[0], yi = bi.pos[1], zi = bi.pos[2];
-      for (let j = 0; j < n; j++) {
-        if (j === i) continue;
-        const bj = bodies[j];
-        const dx = bj.pos[0] - xi, dy = bj.pos[1] - yi, dz = bj.pos[2] - zi;
-        const r2 = dx * dx + dy * dy + dz * dz + eps2;
-        const inv = 1 / Math.sqrt(r2);
-        const s = (G * bj.mass) * inv * inv * inv;
-        ax += dx * s; ay += dy * s; az += dz * s;
-      }
-      acc[i * 3] = ax; acc[i * 3 + 1] = ay; acc[i * 3 + 2] = az;
-    }
+    const out = pairwiseAccelerations(engine.bodies, engine.G, engine.softening);
+    acc.set(out);
   }
 
   function makeNode(cx, cy, cz, half) {
@@ -317,7 +417,18 @@ export function createEngine() {
     }
     survivor.rings = survivor.rings || other.rings;
     removeBody(other.id);
-    emit({ kind, a: survivor, b: other, pos: survivor.pos.slice() });
+    // Enriched payload (additive): existing `kind`/`a`/`b`/`pos` unchanged;
+    // `blackHoleId` is the survivor id for black-hole absorbers else null.
+    // This fixes ui.js feast counting with zero ui.js changes.
+    emit({
+      kind, type: kind,
+      a: survivor, b: other,
+      survivor, consumed: other,
+      absorberId: survivor.id, absorbedId: other.id,
+      survivorId: survivor.id, consumerId: survivor.id,
+      blackHoleId: survivor.type === 'blackhole' ? survivor.id : null,
+      pos: survivor.pos.slice(),
+    });
   }
 
   function handleCollisions() {
@@ -401,25 +512,152 @@ export function createEngine() {
       engine.simTime += h;
       handleCollisions();
     }
+    emitStep({ dt, simTime: engine.simTime, substeps: subs });
   }
 
   // ---- diagnostics --------------------------------------------------------
 
-  function totalEnergy() {
+  /**
+   * Kinetic/potential/total energy split. totalEnergy() delegates here so
+   * telemetry and the headline energy can never diverge.
+   * KE = sum 0.5 m v^2; PE = sum_{i<j} -G m_i m_j / sqrt(d2 + softening^2).
+   * @returns {{kinetic:number, potential:number, total:number}}
+   */
+  function energyBreakdown() {
     const bodies = engine.bodies;
     const eps2 = engine.softening * engine.softening;
-    let e = 0;
+    let kinetic = 0;
     for (const b of bodies) {
-      e += 0.5 * b.mass * (b.vel[0] ** 2 + b.vel[1] ** 2 + b.vel[2] ** 2);
+      kinetic += 0.5 * b.mass * (b.vel[0] ** 2 + b.vel[1] ** 2 + b.vel[2] ** 2);
     }
+    let potential = 0;
     for (let i = 0; i < bodies.length; i++) {
       for (let j = i + 1; j < bodies.length; j++) {
         const a = bodies[i], b = bodies[j];
         const dx = b.pos[0] - a.pos[0], dy = b.pos[1] - a.pos[1], dz = b.pos[2] - a.pos[2];
-        e -= (engine.G * a.mass * b.mass) / Math.sqrt(dx * dx + dy * dy + dz * dz + eps2);
+        potential -= (engine.G * a.mass * b.mass) / Math.sqrt(dx * dx + dy * dy + dz * dz + eps2);
       }
     }
-    return e;
+    return { kinetic, potential, total: kinetic + potential };
+  }
+
+  function totalEnergy() {
+    return energyBreakdown().total;
+  }
+
+  /**
+   * Copy of the current accelerations (body order, Float64Array(3n)).
+   * Computes fresh via computeAccelerations() (Barnes-Hut aware) and
+   * returns a .slice() copy — callers may hold it safely, unlike the
+   * live internal buffer returned by computeAccelerations().
+   */
+  function getAccelerations() {
+    return computeAccelerations().slice();
+  }
+
+  /**
+   * Most massive body (the usual dominant primary), or null when empty.
+   * Ties resolve to the first body in array order. Read-only helper for
+   * overlays/analytics that need a default primary.
+   */
+  function getDominantBody() {
+    let best = null;
+    for (const b of engine.bodies) {
+      if (!best || b.mass > best.mass) best = b;
+    }
+    return best;
+  }
+
+  /**
+   * Immutable deep-clone snapshot of engine state (version 1).
+   * Bodies are full clones (pos/vel sliced). Dust clones are included
+   * unless opts.includeDust === false; opts.maxDust (default 4000) caps
+   * how many dust particles are captured.
+   * @returns {{version:1, simTime:number, G:number, softening:number,
+   *   theta:number, useBarnesHut:boolean, substeps:number,
+   *   bodies:Array, dust?:Array}}
+   */
+  function snapshotState(opts = {}) {
+    const o = opts || {};
+    const includeDust = o.includeDust !== false;
+    const maxDust = Number.isFinite(o.maxDust) ? Math.max(0, Math.floor(o.maxDust)) : 4000;
+    const snap = {
+      version: 1,
+      simTime: engine.simTime,
+      G: engine.G,
+      softening: engine.softening,
+      theta: engine.theta,
+      useBarnesHut: engine.useBarnesHut,
+      substeps: engine.substeps,
+      bodies: engine.bodies.map((b) => ({
+        ...b,
+        pos: Array.isArray(b.pos) ? b.pos.slice() : [0, 0, 0],
+        vel: Array.isArray(b.vel) ? b.vel.slice() : [0, 0, 0],
+      })),
+    };
+    if (includeDust) {
+      snap.dust = engine.dust.slice(0, maxDust).map((p) => ({
+        pos: Array.isArray(p.pos) ? p.pos.slice() : [0, 0, 0],
+        vel: Array.isArray(p.vel) ? p.vel.slice() : [0, 0, 0],
+      }));
+    }
+    return snap;
+  }
+
+  /**
+   * Restore a snapshotState() payload. Returns false (no throw, no state
+   * change) when snap.version !== 1 or the shape is invalid. On success:
+   * restores G/softening/theta/useBarnesHut/substeps/simTime, clears
+   * bodies and re-adds clones with explicit ids preserved (nextId advanced
+   * past the max numeric id), restores dust only when snap.dust is present
+   * (omitted dust leaves live dust untouched). Listeners survive. The
+   * input is cloned again so the caller's snapshot stays immutable.
+   * @returns {boolean}
+   */
+  function restoreState(snap) {
+    if (!snap || typeof snap !== 'object' || snap.version !== 1) return false;
+    if (!Array.isArray(snap.bodies)) return false;
+    if (!Number.isFinite(snap.simTime)) return false;
+    if (!Number.isFinite(snap.G) || !Number.isFinite(snap.softening) || !Number.isFinite(snap.theta)) return false;
+    for (const b of snap.bodies) {
+      if (!b || typeof b !== 'object') return false;
+      if (!Number.isFinite(b.mass) || !Number.isFinite(b.radius)) return false;
+      if (!isFiniteVec3(b.pos) || !isFiniteVec3(b.vel)) return false;
+    }
+    const hasDust = snap.dust !== undefined && snap.dust !== null;
+    if (hasDust) {
+      if (!Array.isArray(snap.dust)) return false;
+      for (const p of snap.dust) {
+        if (!p || !isFiniteVec3(p.pos) || !isFiniteVec3(p.vel)) return false;
+      }
+    }
+    const bodiesClone = snap.bodies.map((b) => ({
+      ...b,
+      pos: b.pos.slice(),
+      vel: b.vel.slice(),
+    }));
+    const dustClone = hasDust
+      ? snap.dust.map((p) => ({ pos: p.pos.slice(), vel: p.vel.slice() }))
+      : null;
+    engine.G = snap.G;
+    engine.softening = snap.softening;
+    engine.theta = snap.theta;
+    engine.useBarnesHut = snap.useBarnesHut !== false;
+    engine.substeps = Number.isFinite(snap.substeps) && snap.substeps >= 1
+      ? Math.floor(snap.substeps) : 1;
+    engine.simTime = snap.simTime;
+    engine.bodies.length = 0;
+    let maxNumericId = 0;
+    for (const b of bodiesClone) {
+      const body = addBody(b);
+      if (typeof body.id === 'number' && body.id > maxNumericId) maxNumericId = body.id;
+    }
+    if (maxNumericId >= nextId) nextId = maxNumericId + 1;
+    if (dustClone) {
+      engine.dust.length = 0;
+      for (const p of dustClone) engine.dust.push(p);
+    }
+    return true;
   }
 
   function totalMomentum() {
