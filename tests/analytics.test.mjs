@@ -745,7 +745,7 @@ test('predictTrajectory: bound orbit, escape, impact, black hole and guards', ()
 test('Shadow-Universe twin: perturbation, growth, resync, gating and guards', () => {
   const e = createEngine();
   e.loadPreset('threeBody');
-  const twin = createShadowTwin(e, { perturbation: 1e-4, bodyId: e.bodies[0].id, mode: 'velocity' });
+  const twin = createShadowTwin(e, { perturbation: 1e-4, bodyId: e.bodies[0].id, mode: 'velocity', active: true });
   assert.equal(twin.isActive(), true);
   assert.equal(twin.engine.bodies.length, 3);
   assert.equal(twin.getState().bodyCount, 3);
@@ -835,7 +835,7 @@ test('Shadow-Universe twin: perturbation, growth, resync, gating and guards', ()
   // >120 live bodies: twin disabled, rms null.
   const big = createEngine();
   for (let i = 0; i < 121; i++) big.addBody({ id: i + 1, mass: 1, radius: 0.1, pos: [i, 0, 0], vel: [0, 0, 0] });
-  const bigTwin = createShadowTwin(big, { perturbation: 1e-4 });
+  const bigTwin = createShadowTwin(big, { perturbation: 1e-4, active: true });
   const tBig = bigTwin.engine.simTime;
   bigTwin.advance(1);
   assert.equal(bigTwin.engine.simTime, tBig, 'advance no-ops above 120 bodies');

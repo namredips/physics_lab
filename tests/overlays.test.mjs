@@ -654,12 +654,15 @@ test('indicators: Hill sphere, Roche ring, habitable annulus, Lagrange points, b
   closeTo(roche.scale.x, expectedRoche, 1e-6, 'roche limit');
   closeTo(roche.position.x, sun.pos[0], 1e-9, 'roche centred on primary');
 
-  // Habitable zone annulus: from L = (R/12)^2*(T/5800)^4, inner/outer radii.
+  // Habitable zone annulus: star-anchored (L3). The band is computed from
+  // the primary star's luminosity scale L = (R/12)^2*(T/5800)^4 with the
+  // fixed 112 sim-u reference — NOT from the selected body's orbital
+  // radius (150 here), so it no longer jumps when the selection changes.
   const habitable = collect(ind, (o) => o.material && Math.abs(o.material.opacity - 0.18) < 1e-9 && o.geometry)[0];
   assert.ok(habitable && habitable.visible, 'habitable annulus visible');
   const L = (sun.radius / 12) ** 2 * (sun.temperature / 5800) ** 4;
-  const inner = 0.95 * 150 * Math.sqrt(L);
-  const outer = 1.37 * 150 * Math.sqrt(L);
+  const inner = 0.95 * 112 * Math.sqrt(L);
+  const outer = 1.37 * 112 * Math.sqrt(L);
   const hPos = habitable.geometry.attributes.position.array;
   const hVerts = habitable.geometry.drawRange.count;
   let minR = Infinity, maxR = -Infinity;
@@ -767,8 +770,12 @@ test('drag-to-launch suspends controls, clamps velocity to 90 and reports the la
   assert.equal(api.getState().dragLaunch, true);
 
   canvas.dispatch('pointerdown', pointerEvent(0, 0));
-  assert.equal(renderer.controlsCalls[renderer.controlsCalls.length - 1], false, 'controls suspended during drag');
+  // M3: a pending click (< 8 px of movement) must NOT suspend controls yet —
+  // normal body selection still works. Suspension starts once the drag
+  // activates at >= 8 px.
+  assert.equal(renderer.controlsCalls.length, 0, 'controls untouched before drag threshold');
   canvas.dispatch('pointermove', pointerEvent(30, 0));
+  assert.equal(renderer.controlsCalls[renderer.controlsCalls.length - 1], false, 'controls suspended once drag activates');
   canvas.dispatch('pointerup', pointerEvent(30, 0));
   assert.equal(launches.length, 1);
   assert.deepEqual(launches[0].pos, [0, 0, 0]);

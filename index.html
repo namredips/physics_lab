@@ -333,7 +333,12 @@ try {
 }
 
 let twin = null;
-try { twin = createShadowTwin(engine); } catch (err) { console.warn('Shadow twin unavailable:', err); }
+try {
+  // M7: start INACTIVE — no hidden second simulation behind Sandbox play.
+  // Lab 6 (openLab) and the Shadow Twin overlay toggle activate + resync.
+  twin = createShadowTwin(engine, { active: false });
+  twin.setActive(false);
+} catch (err) { console.warn('Shadow twin unavailable:', err); }
 
 let telemetry = null;
 try {

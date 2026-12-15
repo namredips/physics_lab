@@ -31,6 +31,7 @@ import {
   hillRadius as analyticsHillRadius,
   rocheLimit as analyticsRocheLimit,
   habitableZone as analyticsHabitableZone,
+  habitableZoneForStar as analyticsHabitableZoneForStar,
   lagrangePoints as analyticsLagrangePoints,
   barycenter as analyticsBarycenter,
 } from './physics-analytics.js';
@@ -95,7 +96,10 @@ const KEPLER_MIN_MOVE = 2;
 const KEPLER_JUMP = 100;
 const POTENTIAL_INTERVAL = 0.25; // 4 Hz
 const INDICATORS_INTERVAL = 0.25; // 4 Hz
-const GHOST_RECOMPUTE_MIN = 0.5; // 2 Hz throttle
+// M4: ghost recomputation during an active drag is animation-frame gated
+// at >= 60 ms (not every pointermove), and never forced while idle.
+const GHOST_RECOMPUTE_MIN = 0.06; // ~16 Hz max during drag
+const GHOST_DRAG_MIN_PX = 8; // M3: plain clicks must not spawn a body
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -354,17 +358,30 @@ export function keplerStep(prev, current) {
 /**
  * Classify a trajectory prediction outcome for ghost-arc colouring.
  * Returns one of "bound" | "escape" | "impact" | "timeout" | "none".
+ *
+ * M1: the N-body SIMULATED classification (pred.classification) wins over
+ * the launch-time two-body analytic class. The analytic value is only a
+ * fallback when the simulated one is missing/indeterminate, because a
+ * launch that looks bound two-body can still impact/escape in the real
+ * many-body scene (and vice versa).
  */
 export function classifyGhostOutcome(pred) {
   if (!pred || typeof pred !== 'object') return 'none';
   const analytic = pred.analyticClassification;
   const cls = pred.classification;
-  // An impact during integration outranks the analytic orbit class.
-  if (pred.impactBodyId != null || cls === 'impact' || analytic === 'impact') return 'impact';
-  const primary = analytic || cls;
-  if (primary === 'escape' || primary === 'unbound' || primary === 'hyperbolic') return 'escape';
-  if (primary === 'bound' || primary === 'stable') return 'bound';
-  if (primary === 'timeout' || cls === 'timeout') return 'timeout';
+  const mapOutcome = (c) => {
+    if (c === 'impact') return 'impact';
+    if (c === 'escape' || c === 'unbound' || c === 'hyperbolic') return 'escape';
+    if (c === 'bound' || c === 'stable') return 'bound';
+    if (c === 'timeout') return 'timeout';
+    return null;
+  };
+  // An impact during integration outranks every other signal.
+  if (pred.impactBodyId != null || cls === 'impact') return 'impact';
+  const simulated = mapOutcome(cls);
+  if (simulated) return simulated;
+  const analyticOutcome = mapOutcome(analytic);
+  if (analyticOutcome) return analyticOutcome;
   // Fall back to the final orbital elements / trajectory shape.
   const pts = pred.points;
   if (Array.isArray(pts) && pts.length >= 2) {
@@ -624,6 +641,11 @@ function pickRoche(primary, secondary, mode = 'fluid') {
 }
 
 function pickHabitable(star, earthDistance) {
+  // L3: prefer the star-anchored annulus (depends only on the star's
+  // luminosity scale); the caller-supplied earthDistance is only a legacy
+  // fallback when no star-anchored helper is available.
+  const anchored = safe(analyticsHabitableZoneForStar, star);
+  if (anchored && Number.isFinite(anchored.inner) && Number.isFinite(anchored.outer)) return anchored;
   const r = safe(analyticsHabitableZone, star, earthDistance);
   if (r && Number.isFinite(r.inner) && Number.isFinite(r.outer)) return r;
   if (!star || !(earthDistance > 0)) return null;
@@ -631,6 +653,25 @@ function pickHabitable(star, earthDistance) {
   if (!(R > 0) || !(T > 0)) return null;
   const L = Math.pow(R / 12, 2) * Math.pow(T / 5800, 4);
   return { inner: 0.95 * earthDistance * Math.sqrt(L), outer: 1.37 * earthDistance * Math.sqrt(L), luminosityProxy: L };
+}
+
+/**
+ * The dominant binary pair for Lagrange overlays (H2): the two most massive
+ * bodies in the scene. Lab 5's explicit pair (lagrange-a / -b) is returned
+ * when present, so the overlay never pairs the central star with the tiny
+ * selected Trojan test mass (lagrange-l4) as if they were the binary.
+ */
+export function dominantBinaryPair(bodies) {
+  const list = (Array.isArray(bodies) ? bodies : []).filter(
+    (b) => b && b.pos && Number.isFinite(b.mass) && b.mass > 0,
+  );
+  const byId = new Map(list.map((b) => [String(b.id), b]));
+  const explicitA = byId.get('lagrange-a');
+  const explicitB = byId.get('lagrange-b');
+  if (explicitA && explicitB) return [explicitA, explicitB];
+  if (list.length < 2) return null;
+  const sorted = list.slice().sort((x, y) => y.mass - x.mass);
+  return [sorted[0], sorted[1]];
 }
 
 function pickLagrange(primary, secondary, G) {
@@ -658,7 +699,14 @@ function pickLagrange(primary, secondary, G) {
     if (len3(c) > 1e-9) w = unitVec(c);
   }
   const p = cross3(w, u);
-  const mid = [bx + u[0] * d * 0.5, by + u[1] * d * 0.5, bz + u[2] * d * 0.5];
+  // True midpoint (pos1+pos2)/2 = B + u*d*(mu1-mu2)/2 (H3): |L4-pos1| ==
+  // |L4-pos2| == d for every mass ratio. B + u*d/2 is only correct for
+  // equal masses.
+  const mid = [
+    (p1[0] + p2[0]) / 2,
+    (p1[1] + p2[1]) / 2,
+    (p1[2] + p2[2]) / 2,
+  ];
   const s3 = Math.sqrt(3) * d / 2;
   const L4 = [mid[0] + p[0] * s3, mid[1] + p[1] * s3, mid[2] + p[2] * s3];
   const L5 = [mid[0] - p[0] * s3, mid[1] - p[1] * s3, mid[2] - p[2] * s3];
@@ -1244,15 +1292,27 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
   group.add(dragPreview);
 
   // Track where the ghost prediction was computed for (body positions change
-  // with time; throttle recompute to 2 Hz while a ghost is live).
+  // with time; throttle recompute to the 60 ms drag gate while dragging and
+  // never force-recompute while idle — M4).
   let ghostDrawnOutcome = 'none';
+
+  function ghostSourceBodies(bodies) {
+    // M4: cap gravitating sources during interactive prediction. The
+    // analytics predictor applies the same top-12 cap for >16 bodies; do
+    // it here too so the fallback path and coincident checks stay cheap
+    // on 61-body scenes.
+    if (!Array.isArray(bodies) || bodies.length <= 16) return bodies;
+    return bodies.slice()
+      .sort((x, y) => ((y && y.mass) || 0) - ((x && x.mass) || 0))
+      .slice(0, 12);
+  }
 
   function computeGhostPrediction(force) {
     if (!ghostLaunch || !ghostLaunch.pos || !ghostLaunch.vel) return null;
     if (!force && ghostPrediction && !ghostPredDirty && (simClock - ghostLastCompute) < GHOST_RECOMPUTE_MIN) return ghostPrediction;
     ghostLastCompute = simClock;
     ghostPredDirty = false;
-    const bodies = engineBodies(engine);
+    const bodies = ghostSourceBodies(engineBodies(engine));
     // A launch point coincident with a live body (e.g. a place-mode drag
     // started on top of a planet, or a test launch from a star's centre)
     // cannot be represented by the real predictor: it registers an instant
@@ -1503,14 +1563,22 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
     const hhat = [hx / hl, hy / hl, hz / hl];
     const Q = cross3(hhat, P);
     const b = a * Math.sqrt(Math.max(0, 1 - e2));
+    // L1: the ellipse centre is offset from the focus (primary) by -P*a*e;
+    // anchoring the parametric ellipse AT the primary shifts the whole
+    // drawn orbit by a*e along the periapsis axis.
+    const cen = [
+      primary.pos[0] - P[0] * a * e,
+      primary.pos[1] - P[1] * a * e,
+      primary.pos[2] - P[2] * a * e,
+    ];
     const out = [];
     for (let i = 0; i <= segments; i++) {
       const th = (i / segments) * Math.PI * 2;
       const cx = Math.cos(th) * a, sy = Math.sin(th) * b;
       out.push(
-        primary.pos[0] + P[0] * cx + Q[0] * sy,
-        primary.pos[1] + P[1] * cx + Q[1] * sy,
-        primary.pos[2] + P[2] * cx + Q[2] * sy,
+        cen[0] + P[0] * cx + Q[0] * sy,
+        cen[1] + P[1] * cx + Q[1] * sy,
+        cen[2] + P[2] * cx + Q[2] * sy,
       );
     }
     return out;
@@ -1672,11 +1740,14 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
       } else habitableMesh.visible = false;
     } else habitableMesh.visible = false;
 
-    // Lagrange points + binary barycentre
-    let showLagrange = showIndicators.lagrange && anchorCentral && anchorOrbiter;
+    // Lagrange points + binary barycentre (H2): compute for the DOMINANT
+    // BINARY pair — the two most massive bodies (or Lab 5's explicit
+    // lagrange-a/-b pair) — never for (central star, selected tiny Trojan).
+    const binaryPair = dominantBinaryPair(bodies);
+    let showLagrange = showIndicators.lagrange && !!binaryPair;
     let lag = null;
     if (showLagrange) {
-      lag = pickLagrange(anchorCentral, anchorOrbiter, engineG(engine));
+      lag = pickLagrange(binaryPair[0], binaryPair[1], engineG(engine));
     }
     if (showLagrange && lag) {
       for (const key of LAGRANGE_KEYS) {
@@ -1827,7 +1898,13 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
   }
 
   // ---------- drag-to-launch ----------
-  const dragState = { active: false, pointerId: null, start: null, pointerDownPrev: null };
+    // M3: a launch drag only EXISTS once the pointer has moved >= 8 px
+    // (client pixels). A plain click keeps normal selection semantics:
+    // no drag preview, no control suspension, no spawn on release.
+    const dragState = {
+      active: false, pointerId: null, start: null, pointerDownPrev: null,
+      startClient: null, launched: false,
+    };
 
   function pointerToPlane(ev) {
     if (!renderer || typeof renderer.screenToWorldOnPlane !== 'function') return null;
@@ -1840,9 +1917,27 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
     if (ev.button !== undefined && ev.button !== 0) return;
     const start = pointerToPlane(ev);
     if (!start) return;
+    // Pending gesture only (M3): do NOT preventDefault, suspend controls or
+    // capture yet — a plain click must still select a body normally. The
+    // drag "activates" (launched=true) on the first move >= 8 px.
     dragState.active = true;
+    dragState.launched = false;
     dragState.pointerId = ev.pointerId;
     dragState.start = start;
+    dragState.startClient = Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)
+      ? [ev.clientX, ev.clientY] : null;
+    dragPreview.visible = false;
+  }
+
+  function maybeActivateDrag(ev) {
+    if (!dragState.active || dragState.launched) return dragState.launched;
+    const s = dragState.startClient;
+    if (!s) return false;
+    const dx = (ev.clientX || 0) - s[0];
+    const dy = (ev.clientY || 0) - s[1];
+    if (Math.hypot(dx, dy) < GHOST_DRAG_MIN_PX) return false;
+    dragState.launched = true;
+    const start = dragState.start;
     if (typeof ev.preventDefault === 'function') ev.preventDefault();
     if (renderer && typeof renderer.setControlsEnabled === 'function') renderer.setControlsEnabled(false);
     if (canvas && typeof canvas.setPointerCapture === 'function' && ev.pointerId != null) {
@@ -1852,6 +1947,8 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
     dragPreviewPositions[3] = start[0]; dragPreviewPositions[4] = start[1]; dragPreviewPositions[5] = start[2];
     dragPreviewGeo.attributes.position.needsUpdate = true;
     dragPreview.visible = true;
+    ghostLastCompute = -Infinity; // first move recomputes immediately
+    return true;
   }
 
   function dragVelocity(current) {
@@ -1865,6 +1962,7 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
 
   function onPointerMove(ev) {
     if (!dragState.active || (ev.pointerId != null && ev.pointerId !== dragState.pointerId)) return;
+    if (!maybeActivateDrag(ev)) return; // still a sub-8px click candidate (M3)
     const cur = pointerToPlane(ev);
     if (!cur) return;
     const vel = dragVelocity(cur);
@@ -1874,14 +1972,18 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
     dragPreviewGeo.attributes.position.needsUpdate = true;
     dragPreviewGeo.computeBoundingSphere?.();
     if (typeof ev.preventDefault === 'function') ev.preventDefault();
-    // Live ghost preview while dragging. Under prefers-reduced-motion the
-    // trajectory is computed on release instead of animating under the cursor.
+    // Live ghost preview while dragging, animation-frame gated at >= 60 ms
+    // (M4): at most one recomputation per gate window; the pending launch
+    // is picked up by update() (or the next gated move). Under
+    // prefers-reduced-motion the trajectory is computed on release.
     if (showGhostArc && !reducedMotion) {
       ghostLaunch = { pos: s.slice(), vel, testRadius: 0 };
-      ghostPrediction = null;
       ghostPredDirty = true;
-      computeGhostPrediction(true);
-      drawGhost();
+      if (simClock - ghostLastCompute >= GHOST_RECOMPUTE_MIN) {
+        computeGhostPrediction(true);
+        drawGhost();
+        ghostPredDirty = false;
+      }
     }
   }
 
@@ -1890,15 +1992,19 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
   function endDrag(cancelled) {
     if (!dragState.active) return;
     const start = dragState.start;
+    const wasLaunched = dragState.launched === true;
     dragState.active = false;
+    dragState.launched = false;
     dragState.pointerId = null;
     dragState.start = null;
-    if (renderer && typeof renderer.setControlsEnabled === 'function') renderer.setControlsEnabled(true);
-    if (canvas && typeof canvas.releasePointerCapture === 'function') {
+    dragState.startClient = null;
+    if (wasLaunched && renderer && typeof renderer.setControlsEnabled === 'function') renderer.setControlsEnabled(true);
+    if (wasLaunched && canvas && typeof canvas.releasePointerCapture === 'function') {
       try { canvas.releasePointerCapture(evPointer); } catch (_) { /* ignore */ }
     }
     dragPreview.visible = false;
-    if (!cancelled && start && typeof o.onLaunch === 'function') {
+    // M3: a sub-8px gesture is a click, not a launch — never spawn.
+    if (!cancelled && wasLaunched && start && typeof o.onLaunch === 'function') {
       const tip = [dragPreviewPositions[3], dragPreviewPositions[4], dragPreviewPositions[5]];
       const vel = [tip[0] - start[0], tip[1] - start[1], tip[2] - start[2]];
       const sp = Math.hypot(vel[0], vel[1], vel[2]);
@@ -1919,6 +2025,10 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
     if (!dragState.active) return;
     if (ev.pointerId != null && ev.pointerId !== dragState.pointerId) return;
     evPointer = ev.pointerId;
+    // A release >= 8 px from pointerdown, with no intervening move hot
+    // enough to activate, still counts as a drag (test harnesses and
+    // coarse pointers may deliver down+up only).
+    maybeActivateDrag(ev);
     const cur = pointerToPlane(ev);
     if (cur) {
       const vel = dragVelocity(cur);
@@ -1958,14 +2068,12 @@ export function createOverlays(renderer, engine, canvas, opts = {}) {
     if (!enabled) { group.visible = false; return; }
     group.visible = true;
 
-    // Recompute the ghost prediction when we crossed the throttle window.
-    // Under prefers-reduced-motion it is only computed on launch change, so
-    // nothing animates or shifts while the operator is reading it.
-    if (ghostLaunch && showGhostArc) {
-      const changed = ghostPrediction == null || ghostPredDirty;
-      if (changed || (!reducedMotion && simClock - ghostLastCompute >= GHOST_RECOMPUTE_MIN)) {
-        computeGhostPrediction(true);
-      }
+    // Recompute the ghost prediction only when the launch actually changed
+    // (drag move / programmatic setGhostLaunch). M4: never force the old
+    // 2 Hz recomputation while idle — a settled ghost arc stays put and
+    // costs nothing per frame.
+    if (ghostLaunch && showGhostArc && (ghostPrediction == null || ghostPredDirty)) {
+      computeGhostPrediction(true);
     }
 
     updateArrows();

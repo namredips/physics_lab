@@ -1566,6 +1566,26 @@ function trojanEquilateralError(ctx, trojanId) {
   };
 }
 
+/**
+ * L7: geometric proximity of a Trojan to the TRUE L4/L5 point of the
+ * current binary (midpoint-based equilateral apex), normalised by the
+ * separation. Equilateral error alone can't distinguish "near L4" from
+ * "near the mirror-image L5" (both form equilateral triangles), so the
+ * criteria additionally require the Trojan to sit close to its own point.
+ */
+function trojanProximity(ctx, trojanId, pointKey) {
+  const a = bodyOf(ctx, LAGRANGE.primaryId);
+  const b = bodyOf(ctx, LAGRANGE.companionId);
+  const t = bodyOf(ctx, trojanId);
+  if (!a || !b || !t) return null;
+  const pts = computeEquilateralPoints(a, b, engineG(ctx));
+  if (!pts || !(pts.d > 0)) return null;
+  const target = pts[pointKey];
+  if (!target) return null;
+  const dist = Math.hypot(t.pos[0] - target[0], t.pos[1] - target[1], t.pos[2] - target[2]);
+  return { proximity: dist / pts.d, dist, d: pts.d };
+}
+
 const labLagrange = {
   id: LAB_IDS.lagrange,
   order: 5,
@@ -1619,39 +1639,44 @@ const labLagrange = {
     },
     {
       id: 'l4-trojan-stable',
-      label: 'Watch the L4 Trojan hold its equilateral triangle',
+      label: 'Watch the L4 Trojan hold its equilateral triangle near L4',
       evaluate(ctx) {
         const info = trojanEquilateralError(ctx, LAGRANGE.l4Id);
-        if (!info) {
+        const prox = trojanProximity(ctx, LAGRANGE.l4Id, 'L4');
+        if (!info || !prox) {
           return { met: false, value: null, detail: 'L4 Trojan or binary stars missing — restart the lab.' };
         }
-        const ok = num(ctx.simTime) >= 15 && info.error <= 0.12;
+        // L7: require BOTH an equilateral triangle AND proximity to the
+        // true L4 point (proximity ≤ 12% of the separation), sustained
+        // past 15 sim-s. Either check alone is spoofable by the mirror point.
+        const ok = num(ctx.simTime) >= 15 && info.error <= 0.12 && prox.proximity <= 0.12;
         if (ok) markDone(ctx, 'l4-trojan-stable');
         return {
           met: ok,
-          value: info.error,
+          value: Math.max(info.error, prox.proximity),
           detail: ok
-            ? `L4 Trojan still forms an equilateral triangle after ${fmtNum(ctx.simTime)} sim-s (max edge error ${(info.error * 100).toFixed(1)}% of d).`
-            : `L4 edge error ${(info.error * 100).toFixed(1)}% of d after ${fmtNum(ctx.simTime)} sim-s — let the libration run to ≥ 15 sim-s.`,
+            ? `L4 Trojan still sits at L4 after ${fmtNum(ctx.simTime)} sim-s (edge error ${(info.error * 100).toFixed(1)}% of d, offset from L4 ${(prox.proximity * 100).toFixed(1)}% of d).`
+            : `L4 edge error ${(info.error * 100).toFixed(1)}% of d, offset from true L4 ${(prox.proximity * 100).toFixed(1)}% of d after ${fmtNum(ctx.simTime)} sim-s — keep Trojans near L4 to ≥ 15 sim-s.`,
         };
       },
     },
     {
       id: 'l5-trojan-stable',
-      label: 'Watch the L5 Trojan hold its equilateral triangle',
+      label: 'Watch the L5 Trojan hold its equilateral triangle near L5',
       evaluate(ctx) {
         const info = trojanEquilateralError(ctx, LAGRANGE.l5Id);
-        if (!info) {
+        const prox = trojanProximity(ctx, LAGRANGE.l5Id, 'L5');
+        if (!info || !prox) {
           return { met: false, value: null, detail: 'L5 Trojan or binary stars missing — restart the lab.' };
         }
-        const ok = num(ctx.simTime) >= 15 && info.error <= 0.12;
+        const ok = num(ctx.simTime) >= 15 && info.error <= 0.12 && prox.proximity <= 0.12;
         if (ok) markDone(ctx, 'l5-trojan-stable');
         return {
           met: ok,
-          value: info.error,
+          value: Math.max(info.error, prox.proximity),
           detail: ok
-            ? `L5 Trojan still forms an equilateral triangle after ${fmtNum(ctx.simTime)} sim-s (max edge error ${(info.error * 100).toFixed(1)}% of d).`
-            : `L5 edge error ${(info.error * 100).toFixed(1)}% of d after ${fmtNum(ctx.simTime)} sim-s — let the libration run to ≥ 15 sim-s.`,
+            ? `L5 Trojan still sits at L5 after ${fmtNum(ctx.simTime)} sim-s (edge error ${(info.error * 100).toFixed(1)}% of d, offset from L5 ${(prox.proximity * 100).toFixed(1)}% of d).`
+            : `L5 edge error ${(info.error * 100).toFixed(1)}% of d, offset from true L5 ${(prox.proximity * 100).toFixed(1)}% of d after ${fmtNum(ctx.simTime)} sim-s — keep Trojans near L5 to ≥ 15 sim-s.`,
         };
       },
     },
@@ -1800,7 +1825,14 @@ const labChaos = {
       label: 'Track the Shadow Twin divergence',
       evaluate(ctx) {
         const valid = chaosTwinSamples(ctx);
-        if (valid.length >= 3) {
+        // L7: "linked" requires real, growing samples — at least 3 samples
+        // spanning a positive time window with strictly increasing
+        // magnitude — not merely the passage of simTime with a frozen
+        // divergence.
+        const span = valid.length >= 2 ? valid[valid.length - 1].t - valid[0].t : 0;
+        const growing = valid.length >= 3
+          && valid[valid.length - 1].logDr > valid[0].logDr;
+        if (valid.length >= 3 && span > 0 && growing) {
           markDone(ctx, 'twin-linked');
           const last = valid[valid.length - 1];
           return {
@@ -1854,12 +1886,14 @@ const labChaos = {
             detail: 'Waiting for twin divergence samples.',
           };
         }
+        // L7: rely on the measured RMS itself (max over the sampled series
+        // must reach 1 sim-u), not on a simTime shortcut.
         let maxLog = -Infinity;
         for (const s of valid) maxLog = Math.max(maxLog, s.logDr);
         const last = valid[valid.length - 1];
         const rmsMax = 10 ** maxLog;
         const rmsLast = 10 ** last.logDr;
-        const ok = maxLog >= 0 || rmsLast >= 1;
+        const ok = rmsMax >= 1;
         if (ok) markDone(ctx, 'sensitive-dependence');
         return {
           met: ok,
@@ -2075,9 +2109,11 @@ const labPhoton = {
         if (!s || !s.el) {
           return { met: false, value: null, detail: 'Black hole or probe missing — restart the lab.' };
         }
+        // L7: rely on the measured angular sweep (accumulated by observe()
+        // from real positions) — never grant a full orbit from simTime.
         const sweep = ctx.metrics && Number.isFinite(ctx.metrics.probeSweep)
           ? ctx.metrics.probeSweep
-          : (num(ctx.simTime) >= 2.5 ? TAU : 0);
+          : 0;
         const ok = s.el.classification === 'bound'
           && s.el.speed >= 80
           && s.el.r <= 60
@@ -2100,9 +2136,10 @@ const labPhoton = {
         if (!s || !s.el) {
           return { met: false, value: null, detail: 'Black hole or probe missing — restart the lab.' };
         }
+        // L7: measured sweep only (see extreme-speed).
         const sweep = ctx.metrics && Number.isFinite(ctx.metrics.probeSweep)
           ? ctx.metrics.probeSweep
-          : (num(ctx.simTime) >= 2 ? TAU : 0);
+          : 0;
         const ok = s.el.classification === 'bound'
           && s.el.r <= s.photonSphere
           && s.el.r > s.captureRadius
@@ -2123,11 +2160,16 @@ const labPhoton = {
       evaluate(ctx) {
         const bh = bodyOf(ctx, PHOTON.bhId);
         if (!bh) return { met: false, value: null, detail: 'Black hole missing — restart the lab.' };
-        const seen = !!(ctx.metrics && ctx.metrics.seenBodies && ctx.metrics.seenBodies.has(PHOTON.skydiverId))
-          || !!(ctx.metrics && ctx.metrics.captured && ctx.metrics.captured.has(PHOTON.skydiverId))
-          || num(ctx.simTime) >= 2.5;
+        // L7: real capture evidence only — the session must have previously
+        // SEEN the skydiver (seenBodies) and recorded its capture
+        // (captured set / horizonCapture flag, fed by observe() and engine
+        // events). simTime alone never grants this criterion.
+        const seenNow = !!(ctx.metrics && ctx.metrics.seenBodies && ctx.metrics.seenBodies.has(PHOTON.skydiverId));
+        const captured = !!(ctx.metrics && ctx.metrics.captured && ctx.metrics.captured.has(PHOTON.skydiverId))
+          || !!(ctx.metrics && ctx.metrics.horizonCapture === true);
+        const seen = seenNow || captured;
         const gone = !bodyOf(ctx, PHOTON.skydiverId);
-        const ok = seen && gone && num(ctx.simTime) > 0.5;
+        const ok = seen && gone && captured && num(ctx.simTime) > 0.5;
         if (ok) markDone(ctx, 'horizon-capture');
         const geo = photonGeometry(bh);
         return {
@@ -2234,7 +2276,7 @@ const labPhoton = {
     heading: 'What you just discovered',
     paragraphs: [
       'Closer to a compact mass, the circular speed climbs as 1/√r: at r = 36 sim-u around a 6000-mass black hole the probe is already moving at ~100 sim-u/s, and it still closes a full orbit in a couple of sim-seconds.',
-      'Cross the capture radius — twice the black hole’s drawn radius in this engine — and the body is consumed: at extreme gravity no Newtonian orbit brings it back. The “photon sphere” circle is drawn at 1.5× that capture radius for orientation.',
+      'Cross the capture radius — twice the black hole’s drawn radius in this engine — and the body is consumed: at extreme gravity no Newtonian orbit brings it back. The “photon sphere” circle is drawn at 1.5× that capture radius for orientation. When the probe vanishes over the horizon, the total mechanical energy you can measure in the scene drops by roughly 28% in a single step: that missing energy did not vanish — the perfectly inelastic capture (merge into the black hole’s mass, survivor velocity set to the momentum-weighted average) turns orbital kinetic energy into heat carried across the horizon, and the absorbed mass leaves the bookkeeping. Energy leaves the visible system because the horizon is a one-way door, not because the integrator broke conservation.',
       'Honest model limit: this is a Newtonian N-body simulation, not general relativity. No relativistic integration is claimed: spacetime curvature, gravitational redshift, photon trajectories and light-speed limits are not simulated, and the photon sphere is only a geometric reference radius.',
     ],
     takeaway: 'Speed rises steeply near a compact mass and a capture radius swallows anything that strays inside — but this lab shows Newtonian gravity, not full relativity.',
@@ -2405,6 +2447,28 @@ export function createLabSession(labId, engine, options = {}) {
     lab,
     get phase() {
       return phase;
+    },
+    /**
+     * M6: restore a saved session (from a share URL) WITHOUT re-running
+     * lab.setup() — the caller restored the bodies/simTime already, so
+     * clear()/setup would destroy them. Locks the saved prediction (when
+     * it names a real choice) at the saved phase/step.
+     */
+    restoreSaved(saved) {
+      const s = saved && typeof saved === 'object' ? saved : {};
+      const pred = s.prediction && typeof s.prediction === 'object' ? s.prediction : null;
+      if (pred && typeof pred.choiceId === 'string') {
+        const choices = lab.prediction && Array.isArray(lab.prediction.choices) ? lab.prediction.choices : [];
+        if (choices.some((c) => c.id === pred.choiceId)) {
+          prediction = {
+            choiceId: pred.choiceId,
+            correct: pred.correct === true || pred.choiceId === lab.prediction.correctChoiceId,
+          };
+          phase = typeof s.phase === 'string' && s.phase ? s.phase : 'experiment';
+          discovered = false;
+        }
+      }
+      return getState();
     },
     get twin() {
       return twin;

@@ -6,17 +6,18 @@
    All contract ids are styled directly regardless of wrapper classes. */
 
 :root {
-  --bg: #070a10;
+  /* PRD §1 palette tokens (visual-plan/PRD.md) — authoritative hex. */
+  --bg: #0d1117;
   --void: #020408;
-  --panel: rgba(10, 14, 20, 0.92);
-  --panel-solid: #0a0e14;
-  --panel-2: #111927;
-  --line: #1e2a38;
-  --ink: #dbe6f2;
-  --muted: #8496ab;
-  --amber: #ffb454;
+  --panel: #0d1117;
+  --panel-solid: #0d1117;
+  --panel-2: #131a24;
+  --line: #223044;
+  --ink: #e6edf3;
+  --muted: #8b9bb4;
+  --amber: #f5a524;
   --amber-dim: #8a6420;
-  --teal: #57d7c5;
+  --teal: #2dd4bf;
   --danger: #ef4444;
   --header-h: 52px;
   --left-w: 264px;

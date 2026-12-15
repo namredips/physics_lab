@@ -38,11 +38,18 @@ export function pairwiseAccelerations(bodies, G, softening = 0) {
       const bj = list[j];
       const dx = bj.pos[0] - xi, dy = bj.pos[1] - yi, dz = bj.pos[2] - zi;
       const r2 = dx * dx + dy * dy + dz * dz + eps2;
+      // Coincident pair with zero softening: no direction exists, so the
+      // pair contributes nothing instead of leaking NaN/Infinity.
+      if (!(r2 > 0)) continue;
       const inv = 1 / Math.sqrt(r2);
+      if (!Number.isFinite(inv)) continue;
       const s = (G * bj.mass) * inv * inv * inv;
+      if (!Number.isFinite(s)) continue;
       ax += dx * s; ay += dy * s; az += dz * s;
     }
-    out[i * 3] = ax; out[i * 3 + 1] = ay; out[i * 3 + 2] = az;
+    out[i * 3] = Number.isFinite(ax) ? ax : 0;
+    out[i * 3 + 1] = Number.isFinite(ay) ? ay : 0;
+    out[i * 3 + 2] = Number.isFinite(az) ? az : 0;
   }
   return out;
 }
@@ -89,6 +96,45 @@ export function stepBodiesLeapfrog(bodies, dt, opts = {}) {
 function isFiniteVec3(v) {
   return Array.isArray(v) && v.length >= 3
     && Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
+}
+
+// Share-URL safety bounds (H1): payloads crossing these limits are rejected
+// by decode/restore validators instead of reaching the integrator.
+export const BODY_TYPE_ALLOWLIST = Object.freeze([
+  'star', 'planet', 'moon', 'blackhole', 'neutron', 'comet', 'asteroid',
+]);
+
+export const VALIDATION_LIMITS = Object.freeze({
+  massMax: 1e9,
+  radiusMax: 1e4,
+  positionMax: 1e6,
+  velocityMax: 1e5,
+  GMax: 500,
+  softeningMax: 20,
+  thetaMin: 0.05,
+  thetaMax: 2.0,
+  timescaleMax: 10,
+  simTimeMax: 1e9,
+  temperatureMax: 1e7,
+});
+
+export function isValidBodyType(type) {
+  // Object.hasOwn (not the `in` operator / truthy lookup) so prototype keys
+  // such as 'constructor' or '__proto__' are rejected cleanly.
+  return typeof type === 'string' && Object.hasOwn(TYPE_COLORS, type);
+}
+
+export function boundedVec3(v, maxComponent, opts = {}) {
+  const max = Number.isFinite(maxComponent) && maxComponent > 0 ? maxComponent : 1e6;
+  const o = opts && typeof opts === 'object' ? opts : {};
+  if (!Array.isArray(v) || v.length !== 3) return null;
+  if (!(Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]))) return null;
+  if (Math.abs(v[0]) > max || Math.abs(v[1]) > max || Math.abs(v[2]) > max) return null;
+  if (o.minSeparation !== undefined) {
+    const ms = Number(o.minSeparation);
+    if (Number.isFinite(ms) && ms > 0 && Math.hypot(v[0], v[1], v[2]) < ms) return null;
+  }
+  return [v[0], v[1], v[2]];
 }
 
 const TYPE_COLORS = {
@@ -205,20 +251,33 @@ export function createEngine() {
   }
 
   function addBody(spec = {}) {
-    const type = TYPE_COLORS[spec.type] !== undefined ? spec.type : 'planet';
+    // TYPE_* lookups must not resolve prototype keys ('constructor',
+    // '__proto__', ...): allowlist via Object.hasOwn so hostile share
+    // payloads fall back to a plain planet instead of inheriting Object
+    // members as mass/radius/color defaults.
+    const type = isValidBodyType(spec.type) ? spec.type : 'planet';
+    const pos = boundedVec3(spec.pos, VALIDATION_LIMITS.positionMax) || [0, 0, 0];
+    const vel = boundedVec3(spec.vel, VALIDATION_LIMITS.velocityMax) || [0, 0, 0];
+    const mass = Number.isFinite(spec.mass) && spec.mass > 0 && spec.mass <= VALIDATION_LIMITS.massMax
+      ? spec.mass : TYPE_MASS[type];
+    const radius = Number.isFinite(spec.radius) && spec.radius > 0 && spec.radius <= VALIDATION_LIMITS.radiusMax
+      ? spec.radius : TYPE_RADIUS[type];
     const body = {
       id: spec.id !== undefined ? spec.id : nextId++,
-      name: spec.name || `${type}-${nextId}`,
+      name: typeof spec.name === 'string' && spec.name ? spec.name : `${type}-${nextId}`,
       type,
-      mass: spec.mass !== undefined ? spec.mass : TYPE_MASS[type],
-      radius: spec.radius !== undefined ? spec.radius : TYPE_RADIUS[type],
-      pos: vec3(spec.pos),
-      vel: vec3(spec.vel),
-      color: spec.color !== undefined ? spec.color : TYPE_COLORS[type],
-      temperature: spec.temperature !== undefined ? spec.temperature : (TYPE_TEMPS[type] || 280),
+      mass,
+      radius,
+      pos,
+      vel,
+      color: Number.isFinite(spec.color) && spec.color >= 0 && spec.color <= 0xffffff
+        ? spec.color : TYPE_COLORS[type],
+      temperature: Number.isFinite(spec.temperature) && spec.temperature >= 0 && spec.temperature <= VALIDATION_LIMITS.temperatureMax
+        ? spec.temperature : (TYPE_TEMPS[type] || 280),
       rings: !!spec.rings,
       galaxyCore: !!spec.galaxyCore,
-      galaxyRadius: spec.galaxyRadius !== undefined ? spec.galaxyRadius : 0,
+      galaxyRadius: Number.isFinite(spec.galaxyRadius) && spec.galaxyRadius >= 0 && spec.galaxyRadius <= VALIDATION_LIMITS.positionMax
+        ? spec.galaxyRadius : 0,
     };
     if (typeof body.id === 'number' && body.id >= nextId) nextId = body.id + 1;
     engine.bodies.push(body);
@@ -356,8 +415,11 @@ export function createEngine() {
         const size = node.half * 2;
         if (!node.children || (size * size) / (r2 + 1e-12) < theta2) {
           const rr = r2 + eps2;
+          if (!(rr > 0)) continue; // coincident node with zero softening: no direction
           const inv = 1 / Math.sqrt(rr);
+          if (!Number.isFinite(inv)) continue;
           const s = G * node.mass * inv * inv * inv;
+          if (!Number.isFinite(s)) continue;
           ax += dx * s; ay += dy * s; az += dz * s;
         } else {
           for (let o = 0; o < 8; o++) stack.push(node.children[o]);
@@ -389,8 +451,11 @@ export function createEngine() {
         const bj = bodies[j];
         const dx = bj.pos[0] - p.pos[0], dy = bj.pos[1] - p.pos[1], dz = bj.pos[2] - p.pos[2];
         const r2 = dx * dx + dy * dy + dz * dz + eps2;
+        if (!(r2 > 0)) { dustAcc[i * 3] = 0; dustAcc[i * 3 + 1] = 0; dustAcc[i * 3 + 2] = 0; continue; }
         const inv = 1 / Math.sqrt(r2);
+        if (!Number.isFinite(inv)) continue;
         const s = G * bj.mass * inv * inv * inv;
+        if (!Number.isFinite(s)) continue;
         ax += dx * s; ay += dy * s; az += dz * s;
       }
       dustAcc[i * 3] = ax; dustAcc[i * 3 + 1] = ay; dustAcc[i * 3 + 2] = az;
@@ -535,7 +600,9 @@ export function createEngine() {
       for (let j = i + 1; j < bodies.length; j++) {
         const a = bodies[i], b = bodies[j];
         const dx = b.pos[0] - a.pos[0], dy = b.pos[1] - a.pos[1], dz = b.pos[2] - a.pos[2];
-        potential -= (engine.G * a.mass * b.mass) / Math.sqrt(dx * dx + dy * dy + dz * dz + eps2);
+        const denom = Math.sqrt(dx * dx + dy * dy + dz * dz + eps2);
+        if (!(denom > 0) || !Number.isFinite(denom)) continue; // coincident pair at zero softening
+        potential -= (engine.G * a.mass * b.mass) / denom;
       }
     }
     return { kinetic, potential, total: kinetic + potential };
@@ -614,21 +681,51 @@ export function createEngine() {
    * input is cloned again so the caller's snapshot stays immutable.
    * @returns {boolean}
    */
+  function validateSnapshotBodies(snap) {
+    // H1: enforce the same finite, bounded ranges as the share decoder, and
+    // reject (when softening is 0) any coincident pair — such a pair has no
+    // defined mutual acceleration and would poison the integrator with NaN.
+    const softening = Number.isFinite(snap.softening) ? snap.softening : 0;
+    for (let i = 0; i < snap.bodies.length; i++) {
+      const b = snap.bodies[i];
+      if (!b || typeof b !== 'object') return false;
+      if (!Number.isFinite(b.mass) || !(b.mass > 0) || b.mass > VALIDATION_LIMITS.massMax) return false;
+      if (!Number.isFinite(b.radius) || !(b.radius > 0) || b.radius > VALIDATION_LIMITS.radiusMax) return false;
+      if (!boundedVec3(b.pos, VALIDATION_LIMITS.positionMax)) return false;
+      if (!boundedVec3(b.vel, VALIDATION_LIMITS.velocityMax)) return false;
+      if (b.type !== undefined && !isValidBodyType(b.type)) return false;
+      if (b.temperature !== undefined
+        && (!Number.isFinite(b.temperature) || b.temperature < 0 || b.temperature > VALIDATION_LIMITS.temperatureMax)) return false;
+      if (b.color !== undefined
+        && (!Number.isFinite(b.color) || b.color < 0 || b.color > 0xffffff)) return false;
+      if (softening === 0) {
+        for (let j = i + 1; j < snap.bodies.length; j++) {
+          const o = snap.bodies[j];
+          if (!o || !isFiniteVec3(o.pos)) continue;
+          const dx = o.pos[0] - b.pos[0];
+          const dy = o.pos[1] - b.pos[1];
+          const dz = o.pos[2] - b.pos[2];
+          if (dx * dx + dy * dy + dz * dz < 1e-12) return false;
+        }
+      }
+    }
+    return true;
+  }
+
   function restoreState(snap) {
     if (!snap || typeof snap !== 'object' || snap.version !== 1) return false;
     if (!Array.isArray(snap.bodies)) return false;
-    if (!Number.isFinite(snap.simTime)) return false;
-    if (!Number.isFinite(snap.G) || !Number.isFinite(snap.softening) || !Number.isFinite(snap.theta)) return false;
-    for (const b of snap.bodies) {
-      if (!b || typeof b !== 'object') return false;
-      if (!Number.isFinite(b.mass) || !Number.isFinite(b.radius)) return false;
-      if (!isFiniteVec3(b.pos) || !isFiniteVec3(b.vel)) return false;
-    }
+    if (!Number.isFinite(snap.simTime) || snap.simTime < 0 || snap.simTime > VALIDATION_LIMITS.simTimeMax) return false;
+    if (!Number.isFinite(snap.G) || !(snap.G > 0) || snap.G > VALIDATION_LIMITS.GMax) return false;
+    if (!Number.isFinite(snap.softening) || snap.softening < 0 || snap.softening > VALIDATION_LIMITS.softeningMax) return false;
+    if (!Number.isFinite(snap.theta) || snap.theta < VALIDATION_LIMITS.thetaMin || snap.theta > VALIDATION_LIMITS.thetaMax) return false;
+    if (!validateSnapshotBodies(snap)) return false;
     const hasDust = snap.dust !== undefined && snap.dust !== null;
     if (hasDust) {
       if (!Array.isArray(snap.dust)) return false;
       for (const p of snap.dust) {
-        if (!p || !isFiniteVec3(p.pos) || !isFiniteVec3(p.vel)) return false;
+        if (!p || !boundedVec3(p.pos, VALIDATION_LIMITS.positionMax)
+          || !boundedVec3(p.vel, VALIDATION_LIMITS.velocityMax)) return false;
       }
     }
     const bodiesClone = snap.bodies.map((b) => ({

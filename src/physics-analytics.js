@@ -32,11 +32,19 @@
 //                           mode?:"learn"|"sandbox",
 //                           lab?:{id,step?}, camera?:{pos:Vec3,target:Vec3} }
 
-import { pairwiseAccelerations, stepBodiesLeapfrog, createEngine } from './engine.js';
+import {
+  pairwiseAccelerations, stepBodiesLeapfrog, createEngine,
+  isValidBodyType, boundedVec3, VALIDATION_LIMITS,
+} from './engine.js';
 
 // Re-exported for stub consumers; the implementation module may also use
 // them internally. (Keeps the import surface explicit for Builder B.)
 export const _engineHelpers = { pairwiseAccelerations, stepBodiesLeapfrog, createEngine };
+
+// Share-payload safety bounds (H1/M6), shared with the engine validator so
+// decode, restore and applyExperiment can never disagree about what is safe.
+export const SHARE_LIMITS = VALIDATION_LIMITS;
+export { isValidBodyType };
 
 /** Analytics contract version. Bump only on breaking payload changes. */
 export const ANALYTICS_VERSION = 1;
@@ -800,6 +808,18 @@ export function habitableZone(star, earthDistance) {
 }
 
 /**
+ * Habitable-zone annulus anchored to a primary star's own luminosity scale
+ * (L3): the band depends only on the star, never on whichever body happens
+ * to be selected, so it stays put when the selection changes.
+ * inner = 0.95 * 112 * sqrt(L), outer = 1.37 * 112 * sqrt(L) with
+ * L = (R/12)^2 * (T/5800)^4 (112 sim-u ≈ Earth's orbit in the solar preset).
+ * @returns {{inner:number, outer:number, luminosityProxy:number}|null}
+ */
+export function habitableZoneForStar(star) {
+  return habitableZone(star, 112);
+}
+
+/**
  * Lagrange points L1..L5 (circular restricted 3-body approximation).
  * u = normalize(pos2-pos1); d = separation; M = m1+m2;
  * B = pos1 + u*(d*m2/M); omega = sqrt(G*M/d^3);
@@ -879,15 +899,20 @@ export function lagrangePoints(primary, secondary, G) {
   if (pl > 1e-12) p = [p[0] / pl, p[1] / pl, p[2] / pl];
 
   const tri = (Math.sqrt(3) * d) / 2;
+  // True midpoint of the two masses, (pos1 + pos2)/2 = B + u*d*(mu1-mu2)/2,
+  // so |L4-pos1| == |L4-pos2| == d for EVERY mass ratio. (B + u*d/2 is only
+  // the midpoint for equal masses and breaks the equilateral geometry
+  // otherwise.)
+  const midOffset = (d * (mu1 - mu2)) / 2;
   const L4 = [
-    B[0] + u[0] * (d / 2) + p[0] * tri,
-    B[1] + u[1] * (d / 2) + p[1] * tri,
-    B[2] + u[2] * (d / 2) + p[2] * tri,
+    B[0] + u[0] * midOffset + p[0] * tri,
+    B[1] + u[1] * midOffset + p[1] * tri,
+    B[2] + u[2] * midOffset + p[2] * tri,
   ];
   const L5 = [
-    B[0] + u[0] * (d / 2) - p[0] * tri,
-    B[1] + u[1] * (d / 2) - p[1] * tri,
-    B[2] + u[2] * (d / 2) - p[2] * tri,
+    B[0] + u[0] * midOffset - p[0] * tri,
+    B[1] + u[1] * midOffset - p[1] * tri,
+    B[2] + u[2] * midOffset - p[2] * tri,
   ];
 
   let L1 = null;
@@ -1023,8 +1048,20 @@ export function predictTrajectory(opts) {
   const stride = Math.max(1, requestedStride, neededStride);
 
   const rawBodies = Array.isArray(o.bodies) ? o.bodies : [];
+  const gravCap = isNum(o.gravitatingCap) && o.gravitatingCap >= 1
+    ? Math.floor(o.gravitatingCap) : 12;
+  let predictorSources = rawBodies;
+  if (rawBodies.length > 16) {
+    // Interactive-drag budget (M4): integrate only the heaviest sources.
+    // A 61-body comet shower otherwise costs O(n²·steps) ≈ 500 ms per
+    // pointermove; the top-12 cap keeps the ghost responsive (< 25 ms)
+    // while the dominant pull (what the arc mostly shows) is preserved.
+    predictorSources = rawBodies.slice()
+      .sort((x, y) => ((y && y.mass) || 0) - ((x && x.mass) || 0))
+      .slice(0, gravCap);
+  }
   const baseBodies = [];
-  for (const b of cloneBodies(rawBodies)) {
+  for (const b of cloneBodies(predictorSources)) {
     if (!validBodyForSim(b)) continue;
     baseBodies.push({
       ...b,
@@ -1228,7 +1265,11 @@ export function predictTrajectory(opts) {
 /**
  * Shadow-Universe twin: a second engine stepped in lockstep with a small
  * perturbation, for chaos labs. opts = { perturbation=0.005 (relative),
- * bodyId=null, mode="velocity"|"position" }. Internally created via
+ * bodyId=null, mode="velocity"|"position", active=false }. With no
+ * explicit bodyId the DEFAULT perturbation targets only the primary
+ * (heaviest / target) star — matching Lab 6's "one star's velocity
+ * differs by 0.5%" narrative (M7) instead of scaling every body.
+ * Internally created via
  * createEngine() + restoreState(source.snapshotState()).
  * Returns { engine, isActive(), setActive(bool), advance(dt), resync(),
  * divergence()->{rms,max,matched,missing:[],perBody:[{id,dist}]},
@@ -1251,7 +1292,10 @@ export function createShadowTwin(sourceEngine, opts) {
   const mode = o.mode === 'position' ? 'position' : 'velocity';
 
   const engine = createEngine();
-  let active = true;
+  // M7: the twin starts INACTIVE (opts.active === true opts in). A hidden
+  // second simulation must never run behind Sandbox free-play; callers
+  // activate + resync explicitly (Lab 6 open, Shadow Twin toggle).
+  let active = o.active === true;
   let lastDivergence = { rms: 0, max: 0, matched: 0, missing: [], perBody: [] };
   const history = [];
   const HISTORY_CAP = 4096;
@@ -1273,9 +1317,20 @@ export function createShadowTwin(sourceEngine, opts) {
     if (m === 0 || perturbation === 0) return;
     const factor = 1 + perturbation * m;
     if (!isNum(factor)) return;
-    const applyAll = bodyId === null || bodyId === undefined;
+    // M7: with no explicit bodyId, perturb ONLY the primary star (heaviest
+    // body; falling back to the first) — Lab 6's narrative is "one star's
+    // velocity differs by 0.5%", not "every body scaled".
+    let targetId = bodyId;
+    if (targetId === null || targetId === undefined) {
+      let heaviest = null;
+      for (const b of engine.bodies) {
+        if (!b || !isNum(b.mass)) continue;
+        if (!heaviest || b.mass > heaviest.mass) heaviest = b;
+      }
+      targetId = heaviest ? heaviest.id : (engine.bodies[0] ? engine.bodies[0].id : undefined);
+    }
     for (const b of engine.bodies) {
-      if (!applyAll && !(b.id !== undefined && String(b.id) === String(bodyId))) continue;
+      if (targetId === undefined || !(b.id !== undefined && String(b.id) === String(targetId))) continue;
       if (mode === 'position') {
         if (!isVec3(b.pos)) continue;
         b.pos[0] *= factor;
@@ -1439,6 +1494,10 @@ export function createSnapshotRing(engine, opts) {
   const ring = [];
   const checkpoints = [];
   let lastCaptureTime = null;
+  // M9: monotonic sequence for default checkpoint names. Deriving the name
+  // from checkpoints.length collides (and silently overwrites) once the
+  // FIFO cap evicts the oldest entry.
+  let checkpointSeq = 0;
 
   function captureNow() {
     const snap = engine.snapshotState({ includeDust: false });
@@ -1512,8 +1571,8 @@ export function createSnapshotRing(engine, opts) {
 
   function setCheckpoint(name) {
     let nm = typeof name === 'string' ? name : (name === undefined || name === null
-      ? `checkpoint-${checkpoints.length + 1}` : String(name));
-    if (!nm) nm = `checkpoint-${checkpoints.length + 1}`;
+      ? `checkpoint-${++checkpointSeq}` : String(name));
+    if (!nm) nm = `checkpoint-${++checkpointSeq}`;
     const snap = engine.snapshotState({ includeDust: false });
     const existing = checkpoints.find((c) => c.name === nm);
     if (existing) existing.snapshot = cloneSnapshot(snap);
@@ -1590,6 +1649,26 @@ function decodeVec3(v) {
   return [v[0], v[1], v[2]];
 }
 
+// H1 share bounds. The engine exports the same limits so decode (here),
+// restore (engine.restoreState) and applyExperiment (learn-ui) enforce one
+// policy: finite, strictly positive mass/radius, bounded pos/vel, validated
+// engine parameters and no coincident bodies at zero softening.
+function inRange(v, lo, hi) {
+  return isNum(v) && v >= lo && v <= hi;
+}
+
+function bodiesCoincide(bodies) {
+  for (let i = 0; i < bodies.length; i++) {
+    for (let j = i + 1; j < bodies.length; j++) {
+      const dx = bodies[j].pos[0] - bodies[i].pos[0];
+      const dy = bodies[j].pos[1] - bodies[i].pos[1];
+      const dz = bodies[j].pos[2] - bodies[i].pos[2];
+      if (dx * dx + dy * dy + dz * dz < 1e-12) return true;
+    }
+  }
+  return false;
+}
+
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
@@ -1623,9 +1702,12 @@ function encodeBody(b) {
 function decodeBody(raw) {
   if (!isPlainObject(raw)) return null;
   if (!(typeof raw.id === 'string' || isNum(raw.id))) return null;
-  if (!isNum(raw.mass) || !isNum(raw.radius)) return null;
-  const pos = decodeVec3(raw.pos);
-  const vel = decodeVec3(raw.vel);
+  // Strict bounds (H1): mass/radius must be finite, positive and capped;
+  // pos/vel must be finite and magnitude-bounded. Anything else is unsafe.
+  if (!inRange(raw.mass, 1e-12, VALIDATION_LIMITS.massMax)) return null;
+  if (!inRange(raw.radius, 1e-12, VALIDATION_LIMITS.radiusMax)) return null;
+  const pos = boundedVec3(raw.pos, VALIDATION_LIMITS.positionMax);
+  const vel = boundedVec3(raw.vel, VALIDATION_LIMITS.velocityMax);
   if (!pos || !vel) return null;
   const out = { id: raw.id };
   if (raw.name !== undefined) {
@@ -1633,7 +1715,9 @@ function decodeBody(raw) {
     out.name = raw.name;
   }
   if (raw.type !== undefined) {
-    if (typeof raw.type !== 'string') return null;
+    // Explicit allowlist via Object.hasOwn in the engine: prototype keys
+    // ('constructor', '__proto__', 'toString', ...) are rejected cleanly.
+    if (!isValidBodyType(raw.type)) return null;
     out.type = raw.type;
   }
   out.mass = raw.mass;
@@ -1641,11 +1725,11 @@ function decodeBody(raw) {
   out.pos = pos;
   out.vel = vel;
   if (raw.color !== undefined) {
-    if (!isNum(raw.color)) return null;
+    if (!inRange(raw.color, 0, 0xffffff)) return null;
     out.color = raw.color;
   }
   if (raw.temperature !== undefined) {
-    if (!isNum(raw.temperature)) return null;
+    if (!inRange(raw.temperature, 0, VALIDATION_LIMITS.temperatureMax)) return null;
     out.temperature = raw.temperature;
   }
   if (raw.rings !== undefined) {
@@ -1771,6 +1855,9 @@ export function encodeExperiment(state) {
   if (isNum(state.softening)) payload.softening = quantize(state.softening, 4);
   if (isNum(state.theta)) payload.theta = quantize(state.theta, 4);
   if (isNum(state.timescaleSlider)) payload.timescaleSlider = quantize(state.timescaleSlider, 4);
+  // M6: engine stepping knobs + lab session state round-trip with the share.
+  if (typeof state.useBarnesHut === 'boolean') payload.useBarnesHut = state.useBarnesHut;
+  if (isNum(state.substeps)) payload.substeps = quantize(state.substeps, 4);
   if (typeof state.running === 'boolean') payload.running = state.running;
   if (isNum(state.simTime)) payload.simTime = quantize(state.simTime, 4);
   if (Array.isArray(state.bodies)) {
@@ -1799,6 +1886,16 @@ export function encodeExperiment(state) {
     && typeof state.lab.id === 'string' && NAME_RE.test(state.lab.id)) {
     const lab = { id: state.lab.id };
     if (isNum(state.lab.step)) lab.step = quantize(state.lab.step, 4);
+    // M6: preserve the saved phase/step and locked prediction (if any) so a
+    // shared lab resumes mid-flow instead of restarting at Predict.
+    if (typeof state.lab.phase === 'string' && NAME_RE.test(state.lab.phase)) lab.phase = state.lab.phase;
+    if (isPlainObject(state.lab.prediction)
+      && typeof state.lab.prediction.choiceId === 'string' && NAME_RE.test(state.lab.prediction.choiceId)) {
+      lab.prediction = {
+        choiceId: state.lab.prediction.choiceId,
+        correct: state.lab.prediction.correct === true,
+      };
+    }
     payload.lab = lab;
   }
   if (isPlainObject(state.camera)) {
@@ -1852,12 +1949,26 @@ export function decodeExperiment(input) {
       out[key] = raw[key];
     }
   }
+  // H1/M6: validate numeric ranges strictly; out-of-range = unsafe payload.
+  if (raw.G !== undefined && !inRange(raw.G, 1e-9, VALIDATION_LIMITS.GMax)) return null;
+  if (raw.softening !== undefined && !inRange(raw.softening, 0, VALIDATION_LIMITS.softeningMax)) return null;
+  if (raw.theta !== undefined && !inRange(raw.theta, VALIDATION_LIMITS.thetaMin, VALIDATION_LIMITS.thetaMax)) return null;
+  if (raw.timescaleSlider !== undefined && !inRange(raw.timescaleSlider, 0, VALIDATION_LIMITS.timescaleMax)) return null;
+  if (raw.useBarnesHut !== undefined) {
+    if (typeof raw.useBarnesHut !== 'boolean') return null;
+    out.useBarnesHut = raw.useBarnesHut;
+  }
+  if (raw.substeps !== undefined) {
+    if (!isNum(raw.substeps) || raw.substeps < 1 || raw.substeps > 16
+      || Math.floor(raw.substeps) !== raw.substeps) return null;
+    out.substeps = raw.substeps;
+  }
   if (raw.running !== undefined) {
     if (typeof raw.running !== 'boolean') return null;
     out.running = raw.running;
   }
   if (raw.simTime !== undefined) {
-    if (!isNum(raw.simTime)) return null;
+    if (!inRange(raw.simTime, 0, VALIDATION_LIMITS.simTimeMax)) return null;
     out.simTime = raw.simTime;
   }
   if (raw.bodies !== undefined) {
@@ -1869,6 +1980,9 @@ export function decodeExperiment(input) {
       if (!db) return null;
       bodies.push(db);
     }
+    // Coincident pairs are only degenerate at zero softening (H1).
+    const softForBodies = raw.softening !== undefined ? raw.softening : null;
+    if (softForBodies === 0 && bodiesCoincide(bodies)) return null;
     out.bodies = bodies;
   }
   if (raw.selectedId !== undefined) {
@@ -1906,12 +2020,25 @@ export function decodeExperiment(input) {
       if (!isNum(raw.lab.step)) return null;
       lab.step = raw.lab.step;
     }
+    if (raw.lab.phase !== undefined) {
+      if (typeof raw.lab.phase !== 'string' || !NAME_RE.test(raw.lab.phase)) return null;
+      lab.phase = raw.lab.phase;
+    }
+    if (raw.lab.prediction !== undefined) {
+      if (!isPlainObject(raw.lab.prediction)) return null;
+      if (typeof raw.lab.prediction.choiceId !== 'string' || !NAME_RE.test(raw.lab.prediction.choiceId)) return null;
+      if (raw.lab.prediction.correct !== undefined && typeof raw.lab.prediction.correct !== 'boolean') return null;
+      lab.prediction = {
+        choiceId: raw.lab.prediction.choiceId,
+        correct: raw.lab.prediction.correct === true,
+      };
+    }
     out.lab = lab;
   }
   if (raw.camera !== undefined) {
     if (!isPlainObject(raw.camera)) return null;
-    const pos = decodeVec3(raw.camera.pos);
-    const target = decodeVec3(raw.camera.target);
+    const pos = boundedVec3(raw.camera.pos, VALIDATION_LIMITS.positionMax);
+    const target = boundedVec3(raw.camera.target, VALIDATION_LIMITS.positionMax);
     if (!pos || !target) return null;
     out.camera = { pos, target };
   }

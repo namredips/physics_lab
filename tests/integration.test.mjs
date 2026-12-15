@@ -315,7 +315,7 @@ test('integration: lab 6 Chaos + real Shadow Twin lifecycle', () => {
   const engine = createEngine();
   const lab = curriculum.getLab('chaos');
   lab.setup(engine, { loadPreset: (key) => engine.loadPreset(key) });
-  const twin = analytics.createShadowTwin(engine);
+  const twin = analytics.createShadowTwin(engine, { active: true });
   const session = curriculum.createLabSession(lab.id, engine, { twin });
   session.choosePrediction('diverge');
   // Drive live + twin in lockstep exactly as learn-ui's onStep hook does.
@@ -474,7 +474,7 @@ test('integration: snapshot ring + shadow twin drive rewind/checkpoint flows', (
   assert.equal(ring.restoreCheckpoint(name), true);
   assert.deepEqual(ring.listCheckpoints().map((c) => c.name), ['before-test']);
 
-  const twin = analytics.createShadowTwin(engine);
+  const twin = analytics.createShadowTwin(engine, { active: true });
   assert.equal(twin.isActive(), true);
   const before = engine.simTime;
   twin.advance(0.1);

@@ -29,7 +29,9 @@ import {
 } from './curriculum.js';
 import {
   buildShareURL, decodeExperiment, selectPrimary, computeOrbitalElements,
+  isValidBodyType,
 } from './physics-analytics.js';
+import { VALIDATION_LIMITS, boundedVec3 } from './engine.js';
 import { PLOT_IDS } from './telemetry.js';
 
 const $ = (id) => (typeof document !== 'undefined' ? document.getElementById(id) : null);
@@ -158,7 +160,9 @@ export function initLearnUI(ctx) {
     const speed = el && Number.isFinite(el.speed) ? el.speed
       : (body && Array.isArray(body.vel) ? Math.hypot(body.vel[0], body.vel[1], body.vel[2]) : null);
     const M = primary ? primary.mass : null;
-    const mu = Number.isFinite(M) && r ? G * M : null;
+    // L2: mu includes BOTH masses (as computeOrbitalElements does); the old
+    // G*M_primary-only mu understated g, v_circ and the period.
+    const mu = Number.isFinite(M) && body && Number.isFinite(body.mass) ? G * (M + body.mass) : null;
     const vCirc = mu && r ? Math.sqrt(mu / r) : null;
     const vRatio = vCirc && speed != null ? speed / vCirc : null;
     const row = (heading, rendered, intuition, units) => ({
@@ -185,7 +189,9 @@ export function initLearnUI(ctx) {
       ),
       row(
         "Kepler's third law",
-        `T = 2π√(a³ / (G·M)) = ${fmt(el && Number.isFinite(el.T) ? 2 * Math.PI * Math.sqrt(Math.max(0, (el.a || 0) ** 3) / Math.max(mu || 1, 1e-12)) : null)} sim-s (a = ${fmt(el && Number.isFinite(el.a) ? el.a : null)} sim-u)`,
+        (!el || !(el.a > 0) || !Number.isFinite(el.a) || !el.bound)
+          ? `T = — (unbound) (a = ${fmt(el && Number.isFinite(el.a) ? el.a : null)} sim-u)`
+          : `T = 2π√(a³ / (G·M)) = ${fmt(mu ? 2 * Math.PI * Math.sqrt((el.a ** 3) / Math.max(mu, 1e-12)) : null)} sim-s (a = ${fmt(el.a)} sim-u)`,
         'Period² grows with a³ — measure the orbit size and you know its clock.',
         { T: 'sim-s', a: 'sim-u' },
       ),
@@ -287,13 +293,25 @@ export function initLearnUI(ctx) {
     try { overlays.setShowGhostArc(!!state.ghost); } catch (_) { /* ignore */ }
     try { overlays.setShadowTwin(state.twin ? twin : null); } catch (_) { /* ignore */ }
     try { overlays.setDragLaunchEnabled(!!state.ghost && ui.state?.placeMode !== true); } catch (_) { /* ignore */ }
-    // Habitable-zone annulus needs a reference distance; use the selected
-    // body's orbital radius (or the innermost orbiting body) when available.
+    // M7: Shadow Twin lifecycle — toggling the overlay ON outside Chaos
+    // activates + resyncs the twin so ghosts diverge from the live scene
+    // instead of showing a stale clone; toggling OFF parks it.
     try {
-      const sel = selectedBodyNow();
-      const ref = sel ? selectPrimary(sel, bodies()) : null;
-      const dist = sel && ref ? Math.hypot(sel.pos[0] - ref.pos[0], sel.pos[1] - ref.pos[1], sel.pos[2] - ref.pos[2]) : null;
-      overlays.setHabitableReference(state.stability && dist ? dist : null);
+      if (twin && typeof twin.setActive === 'function') {
+        if (state.twin) {
+          twin.setActive(true);
+          if (typeof twin.resync === 'function') twin.resync();
+        } else if (!session || activeLabId !== 'chaos') {
+          twin.setActive(false);
+        }
+      }
+    } catch (_) { /* ignore */ }
+    // L3: habitable-zone annulus is anchored to the primary star's own
+    // luminosity scale (star-anchored band inside overlays), so the
+    // reference distance is a fixed 112 sim-u scale — never the selected
+    // body's current orbital radius, which made the band jump on selection.
+    try {
+      overlays.setHabitableReference(state.stability ? 112 : null);
     } catch (_) { /* ignore */ }
   }
 
@@ -321,11 +339,9 @@ export function initLearnUI(ctx) {
   function refreshHabitableReference() {
     if (!overlays || !viewState.stability) return;
     try {
-      const sel = selectedBodyNow();
-      const ref = sel ? selectPrimary(sel, bodies()) : null;
-      const dist = sel && ref
-        ? Math.hypot(sel.pos[0] - ref.pos[0], sel.pos[1] - ref.pos[1], sel.pos[2] - ref.pos[2]) : null;
-      overlays.setHabitableReference(dist || null);
+      // L3: fixed star-anchored scale (see applyViewState) — selection
+      // changes must not move the habitable band.
+      overlays.setHabitableReference(112);
     } catch (_) { /* ignore */ }
   }
 
@@ -402,9 +418,32 @@ export function initLearnUI(ctx) {
     if (visible && labSectEl) labSectEl.classList.add('lab-open');
   }
 
+  // M2: the 250 ms uiTick calls refreshLab() → renderPrediction(). Rebuilding
+  // innerHTML every tick destroyed the learner's chosen highlight and
+  // keyboard focus. Rebuild ONLY when the lab, phase or locked choice
+  // actually changes; otherwise patch classes/aria-pressed in place.
+  let predictionDomKey = '';
+
   function renderPrediction(lab) {
     if (!labPredictEl) return;
-    const chosen = session && session.getState ? session.getState().prediction : null;
+    const st = session && session.getState ? session.getState() : null;
+    const chosen = st ? st.prediction : null;
+    const domKey = `${lab.id}|${st ? st.phase : ''}|${chosen ? chosen.choiceId : ''}`;
+    if (domKey === predictionDomKey && labPredictEl.querySelector('.pred-choice')) {
+      labPredictEl.querySelectorAll('.pred-choice').forEach((btn) => {
+        // Pre-lock, the learner's pick lives in currentPredictionChoice;
+        // the locked choice (when present) is authoritative.
+        const picked = chosen ? chosen.choiceId : currentPredictionChoice;
+        const marked = !!picked && picked === btn.dataset.choice;
+        const correct = !!chosen && lab.prediction.correctChoiceId === btn.dataset.choice;
+        btn.classList.toggle('chosen', marked);
+        btn.classList.toggle('correct', correct);
+        btn.setAttribute('aria-pressed', String(marked));
+        btn.disabled = !!chosen;
+      });
+      return;
+    }
+    predictionDomKey = domKey;
     const q = lab.prediction.question;
     const choices = lab.prediction.choices.map((ch) => {
       const locked = !!chosen;
@@ -530,6 +569,9 @@ export function initLearnUI(ctx) {
     const lab = session.lab;
     renderPrediction(lab);
     renderCriteria(ev);
+    // L4: labs configure engine params in setup(); the Physics panel
+    // sliders must follow so the readouts never lie about the live values.
+    syncPhysicsSlidersFromEngine();
     if (ev.complete && !completedThisOpen) {
       completedThisOpen = true;
       const st = session.getState ? session.getState() : {};
@@ -560,6 +602,7 @@ export function initLearnUI(ctx) {
     activeLabId = lab.id;
     completedThisOpen = false;
     currentPredictionChoice = null;
+    predictionDomKey = ''; // M2: force the prediction DOM rebuild for the new lab
     const setupResult = lab.setup(engine, {
       loadPreset: (key) => {
         try { engine.loadPreset(key); } catch (_) { /* ignore */ }
@@ -580,7 +623,13 @@ export function initLearnUI(ctx) {
       syncTelemetryTabs();
     }
     try { ring?.clear(); } catch (_) { /* ignore */ }
+    // M8: the snapshot ring was just cleared — wipe stale checkpoint chips
+    // and timeline immediately instead of leaving the old scene's UI up.
+    refreshRewindUI();
     if (lab.id === 'chaos' && twin) {
+      // H4: reopening Chaos must ALWAYS produce an active, resynced twin
+      // (closeLab parks it; a bare resync() left it inactive forever).
+      try { twin.setActive?.(true); } catch (_) { /* ignore */ }
       try { twin.resync(); } catch (_) { /* ignore */ }
       try { session.setTwin(twin); } catch (_) { /* ignore */ }
       try { overlays?.setShadowTwin(twin); } catch (_) { /* ignore */ }
@@ -593,6 +642,8 @@ export function initLearnUI(ctx) {
     // Prediction phase pauses the sim; the learner studies the setup, then
     // locks a prediction and presses Continue to resume measuring.
     try { ui.setRunning?.(false); } catch (_) { /* ignore */ }
+    // L4: reflect any lab-configured engine parameters in the Physics panel.
+    syncPhysicsSlidersFromEngine();
     refreshLab();
     frameLabCamera(lab, Boolean(opts && opts.fromURL));
     announce(`Lab ${lab.order} opened: ${lab.title}. Make a prediction to begin.`);
@@ -605,6 +656,9 @@ export function initLearnUI(ctx) {
     if (session && activeLabId === 'chaos' && twin) {
       try { twin.setActive?.(false); } catch (_) { /* ignore */ }
     }
+    // The lab hint forced viewState.twin=true; clear it so the
+    // applyViewState below does not immediately re-activate the twin.
+    if (activeLabId === 'chaos') viewState.twin = false;
     session = null;
     activeLabId = null;
     lastEval = null;
@@ -861,12 +915,22 @@ export function initLearnUI(ctx) {
       toggles: currentToggleValues(),
       mode,
       running: ui.isRunning ? ui.isRunning() : undefined,
+      // M6: stepping knobs round-trip with the share.
+      useBarnesHut: typeof engine.useBarnesHut === 'boolean' ? engine.useBarnesHut : undefined,
+      substeps: Number.isFinite(engine.substeps) ? Math.floor(engine.substeps) : undefined,
     };
     const tsEl = $('in-timescale');
     if (tsEl && Number.isFinite(Number(tsEl.value))) state.timescaleSlider = Number(tsEl.value);
     if (activeLabId) {
       const st = session && session.getState ? session.getState() : null;
-      state.lab = { id: activeLabId, step: st ? st.latched.length : 0 };
+      state.lab = {
+        id: activeLabId,
+        step: st ? st.latched.length : 0,
+        phase: st ? st.phase : undefined,
+        prediction: st && st.prediction
+          ? { choiceId: st.prediction.choiceId, correct: !!st.prediction.correct }
+          : undefined,
+      };
     }
     try {
       const camPos = renderer.camera && renderer.camera.position
@@ -894,27 +958,138 @@ export function initLearnUI(ctx) {
     try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch (_) { /* ignore */ }
   }
 
+  // H1: strict pre-validation for applyExperiment. Returns {ok:false,error}
+  // on any unsafe field so a hostile share URL can never partially apply
+  // (and never overwrites existing engine values with raw unvalidated state).
+  function shareValueInRange(v, lo, hi) {
+    return Number.isFinite(v) && v >= lo && v <= hi;
+  }
+
+  function validateShareState(state) {
+    const fail = (error) => ({ ok: false, error });
+    if (!state || typeof state !== 'object') return fail('share state is not an object');
+    if (state.G !== undefined && !shareValueInRange(state.G, 1e-9, VALIDATION_LIMITS.GMax)) return fail('G out of range');
+    if (state.softening !== undefined && !shareValueInRange(state.softening, 0, VALIDATION_LIMITS.softeningMax)) return fail('softening out of range');
+    if (state.theta !== undefined && !shareValueInRange(state.theta, VALIDATION_LIMITS.thetaMin, VALIDATION_LIMITS.thetaMax)) return fail('theta out of range');
+    if (state.timescaleSlider !== undefined && !shareValueInRange(state.timescaleSlider, 0, VALIDATION_LIMITS.timescaleMax)) return fail('timescale out of range');
+    if (state.simTime !== undefined && !shareValueInRange(state.simTime, 0, VALIDATION_LIMITS.simTimeMax)) return fail('simTime out of range');
+    if (state.substeps !== undefined
+      && (!Number.isFinite(state.substeps) || state.substeps < 1 || state.substeps > 16
+        || Math.floor(state.substeps) !== state.substeps)) return fail('substeps out of range');
+    if (state.useBarnesHut !== undefined && typeof state.useBarnesHut !== 'boolean') return fail('useBarnesHut must be boolean');
+    if (state.running !== undefined && typeof state.running !== 'boolean') return fail('running must be boolean');
+    if (Array.isArray(state.bodies)) {
+      for (const b of state.bodies) {
+        if (!b || typeof b !== 'object') return fail('invalid body');
+        if (!shareValueInRange(b.mass, 1e-12, VALIDATION_LIMITS.massMax)) return fail('body mass out of range');
+        if (!shareValueInRange(b.radius, 1e-12, VALIDATION_LIMITS.radiusMax)) return fail('body radius out of range');
+        if (!boundedVec3(b.pos, VALIDATION_LIMITS.positionMax)) return fail('body position out of range');
+        if (!boundedVec3(b.vel, VALIDATION_LIMITS.velocityMax)) return fail('body velocity out of range');
+        if (b.type !== undefined && !isValidBodyType(b.type)) return fail('body type not allowed');
+        if (b.color !== undefined && !shareValueInRange(b.color, 0, 0xffffff)) return fail('body color out of range');
+        if (b.temperature !== undefined && !shareValueInRange(b.temperature, 0, VALIDATION_LIMITS.temperatureMax)) return fail('body temperature out of range');
+      }
+      const soft = state.softening === 0 ? 0 : null;
+      if (soft === 0) {
+        for (let i = 0; i < state.bodies.length; i++) {
+          for (let j = i + 1; j < state.bodies.length; j++) {
+            const a = state.bodies[i].pos, c = state.bodies[j].pos;
+            const dx = c[0] - a[0], dy = c[1] - a[1], dz = c[2] - a[2];
+            if (dx * dx + dy * dy + dz * dz < 1e-12) return fail('coincident bodies at zero softening');
+          }
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  function attachRestoredLab(state) {
+    // M6: attach the lab UI session at the saved phase/prediction WITHOUT
+    // calling lab.setup() / engine.clear() — the shared bodies and simTime
+    // were already restored and must survive.
+    const lab = getLab(state.lab.id);
+    if (!lab) return false;
+    session = createLabSession(lab.id, engine, { twin: lab.id === 'chaos' ? twin : null });
+    activeLabId = lab.id;
+    completedThisOpen = false;
+    currentPredictionChoice = null;
+    predictionDomKey = '';
+    // Rebuild the ids map from the restored bodies by their stable ids
+    // (the same ids lab.setup() would have created). Camera focus falls
+    // back to the shared selection, then the first restored body.
+    const ids = {};
+    const all = bodies();
+    const findById = (id) => all.find((b) => b && String(b.id) === String(id)) || null;
+    const fallbackId = state.selectedId != null && findById(state.selectedId)
+      ? state.selectedId : firstBodyId(all);
+    for (const key of ['star', 'probe', 'giant', 'moon', 'skydiver', 'a', 'b', 'c']) {
+      if (fallbackId != null) ids[key] = fallbackId;
+    }
+    if (findById('lagrange-a')) ids.primary = 'lagrange-a';
+    if (findById('lagrange-b')) ids.companion = 'lagrange-b';
+    if (findById('lagrange-l4')) ids.l4 = 'lagrange-l4';
+    if (findById('lagrange-l5')) ids.l5 = 'lagrange-l5';
+    if (findById('chaos-a')) ids.a = 'chaos-a';
+    if (findById('photon-probe')) ids.probe = 'photon-probe';
+    if (findById('photon-probe') && !ids.star) ids.star = fallbackId;
+    session.ids = ids;
+    if (typeof session.restoreSaved === 'function') {
+      session.restoreSaved({
+        phase: state.lab.phase,
+        step: state.lab.step,
+        prediction: state.lab.prediction,
+      });
+    }
+    if (lab.id === 'chaos' && twin) {
+      try { twin.setActive?.(true); } catch (_) { /* ignore */ }
+      try { twin.resync(); } catch (_) { /* ignore */ }
+      try { session.setTwin(twin); } catch (_) { /* ignore */ }
+      try { overlays?.setShadowTwin(twin); } catch (_) { /* ignore */ }
+    }
+    if (lab.overlaysHint) applyOverlaysHint(lab.overlaysHint);
+    if (labTitleEl) labTitleEl.textContent = `Lab ${lab.order} — ${lab.title}`;
+    if (labConceptEl) labConceptEl.textContent = `${lab.concept} · ~${lab.minutes} min`;
+    if (labDebriefEl) { labDebriefEl.innerHTML = ''; labDebriefEl.hidden = true; }
+    renderLabActions(lab);
+    setLabCardVisible(true);
+    renderPrediction(lab);
+    syncPhysicsSlidersFromEngine(); // L4
+    refreshLab();
+    frameLabCamera(lab, true);
+    refreshMasteryHeader();
+    return true;
+  }
+
+  function firstBodyId(list) {
+    return Array.isArray(list) && list.length && list[0] && list[0].id != null ? list[0].id : null;
+  }
+
   function applyExperiment(state) {
-    if (!state || typeof state !== 'object') return false;
+    // H1: validate EVERYTHING before mutating anything. Unsafe payloads
+    // return {ok:false,error} and leave the live engine/panel untouched —
+    // never overwrite clamped engine values with unvalidated raw state.
+    const check = validateShareState(state);
+    if (!check.ok) return check;
     const hasBodies = Array.isArray(state.bodies) && state.bodies.length > 0;
     const wantsLab = state.lab && typeof state.lab.id === 'string' && getLab(state.lab.id);
+    const restoredBodies = hasBodies;
 
     if (hasBodies) {
       // Explicit bodies win: restore the exact snapshot (dust omitted, so
-      // live dust is untouched).
+      // live dust is untouched). Validated values from `state` only.
       const snap = {
         version: 1,
         simTime: Number.isFinite(state.simTime) ? state.simTime : 0,
         G: Number.isFinite(state.G) ? state.G : 60,
         softening: Number.isFinite(state.softening) ? state.softening : 0,
         theta: Number.isFinite(state.theta) ? state.theta : 0.7,
-        useBarnesHut: true,
-        substeps: 1,
+        useBarnesHut: typeof state.useBarnesHut === 'boolean' ? state.useBarnesHut : true,
+        substeps: Number.isFinite(state.substeps) ? state.substeps : 1,
         bodies: state.bodies.map((b) => ({ ...b, pos: vec3(b.pos), vel: vec3(b.vel) })),
       };
       let ok = false;
       try { ok = typeof engine.restoreState === 'function' ? engine.restoreState(snap) : false; } catch (_) { ok = false; }
-      if (!ok) return false;
+      if (!ok) return { ok: false, error: 'snapshot restore failed validation' };
       try { renderer.clearTrails?.(); } catch (_) { /* ignore */ }
     } else if (typeof state.preset === 'string') {
       let ok = false;
@@ -922,17 +1097,19 @@ export function initLearnUI(ctx) {
       if (!ok) {
         try { engine.loadPreset?.(state.preset); ok = true; } catch (_) { ok = false; }
       }
-      if (!ok) return false;
+      if (!ok) return { ok: false, error: 'preset could not be applied' };
     }
 
     if (Number.isFinite(state.G)) setSliderAndDispatch('in-G', state.G);
     if (Number.isFinite(state.softening)) setSliderAndDispatch('in-soft', state.softening);
     if (Number.isFinite(state.theta)) setSliderAndDispatch('in-theta', state.theta);
     if (Number.isFinite(state.timescaleSlider)) setSliderAndDispatch('in-timescale', state.timescaleSlider);
-    // Engine-level values (when sliders were absent) still apply.
+    // Engine-level values (validated above; when sliders were absent) apply.
     if (Number.isFinite(state.G)) { try { engine.G = state.G; } catch (_) { /* ignore */ } }
     if (Number.isFinite(state.softening)) { try { engine.softening = state.softening; } catch (_) { /* ignore */ } }
     if (Number.isFinite(state.theta)) { try { engine.theta = state.theta; } catch (_) { /* ignore */ } }
+    if (typeof state.useBarnesHut === 'boolean') { try { engine.useBarnesHut = state.useBarnesHut; } catch (_) { /* ignore */ } }
+    if (Number.isFinite(state.substeps)) { try { engine.substeps = state.substeps; } catch (_) { /* ignore */ } }
 
     if (state.toggles && typeof state.toggles === 'object') {
       setToggleAndDispatch('tg-trails', state.toggles.trails);
@@ -944,7 +1121,13 @@ export function initLearnUI(ctx) {
 
     if (state.mode === 'learn' || state.mode === 'sandbox') setMode(state.mode, { silent: true });
 
-    if (wantsLab) openLab(state.lab.id, { fromURL: true });
+    // M6: bodies were already restored — attach the lab session at its
+    // saved phase/prediction WITHOUT lab.setup()/engine.clear(). A
+    // preset-only share (no bodies) still opens the lab normally.
+    if (wantsLab) {
+      if (restoredBodies) attachRestoredLab(state);
+      else openLab(state.lab.id, { fromURL: true });
+    }
 
     const selId = state.selectedId != null ? state.selectedId : null;
     if (selId != null) {
@@ -955,15 +1138,21 @@ export function initLearnUI(ctx) {
       }
     }
     if (state.running === false) { try { ui.setRunning?.(false); } catch (_) { /* ignore */ } }
-    if (state.running === true && !session) { try { ui.setRunning?.(True); } catch (_) { /* ignore */ } }
+    // M5: resume uses lowercase true (the old capital-T typo threw a
+    // ReferenceError and silently swallowed running:true Sandbox shares).
+    if (state.running === true) { try { ui.setRunning?.(true); } catch (_) { /* ignore */ } }
 
     if (state.camera && typeof renderer.flyTo === 'function') {
-      try { renderer.flyTo(vec3(state.camera.pos), vec3(state.camera.target), REDUCED ? 0 : 0.6); } catch (_) { /* ignore */ }
+      const camPos = boundedVec3(state.camera.pos, VALIDATION_LIMITS.positionMax);
+      const camTg = boundedVec3(state.camera.target, VALIDATION_LIMITS.positionMax);
+      if (camPos && camTg) {
+        try { renderer.flyTo(camPos, camTg, REDUCED ? 0 : 0.6); } catch (_) { /* ignore */ }
+      }
     }
     equationCacheKey = '';
     refreshEquationCard(true);
     refreshRewindUI();
-    return true;
+    return { ok: true };
   }
 
   function shareExperiment() {
@@ -999,9 +1188,10 @@ export function initLearnUI(ctx) {
       toast('Shared link could not be read — keeping the current universe', 3600);
       return false;
     }
-    const ok = applyExperiment(state);
+    const res = applyExperiment(state);
+    const ok = res === true || (res && res.ok === true);
     if (ok) toast('Shared experiment loaded from the link', 3200);
-    else toast('Shared link could not be applied — keeping the current universe', 3600);
+    else toast(`Shared link could not be applied — keeping the current universe${res && res.error ? `: ${res.error}` : ''}`, 3600);
     return ok;
   }
 
@@ -1103,11 +1293,48 @@ export function initLearnUI(ctx) {
     });
   }
 
+  // L4: push live engine parameters into the Physics panel sliders (+
+  // readouts). ui.js owns the same elements; writing value + dispatching
+  // input lets its handlers/readouts update exactly once. Timescale is
+  // ui-owned: only the <output> label reflects engine excursions.
+  function syncPhysicsSlidersFromEngine() {
+    const syncOne = (id, value) => {
+      const el = $(id);
+      if (!el || !Number.isFinite(value)) return;
+      if (String(el.value) !== String(value)) {
+        el.value = String(value);
+        try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (_) { /* ignore */ }
+      }
+    };
+    syncOne('in-G', engine.G);
+    syncOne('in-soft', engine.softening);
+    syncOne('in-theta', engine.theta);
+    const tsEl = $('in-timescale');
+    const tsOut = $('in-timescale-val');
+    if (tsEl && tsOut && tsEl.value !== tsOut.textContent) {
+      // Readout only; the slider position itself is ui state (speed scale).
+      try { tsOut.textContent = `Speed ${tsEl.value}×`; } catch (_) { /* ignore */ }
+    }
+  }
+
   // ------------------------------------------------------------------
   // 250 ms uiTick
   // ------------------------------------------------------------------
   let lastSelectedKey = '__init__';
   let destroyed = false;
+
+  // M8: rewind-UI signature across the 250 ms tick (snapshot count +
+  // latest time + checkpoint names). only refresh when it actually moved.
+  let rewindUiKey = '';
+  function maybeRefreshRewindUI() {
+    const list = ring && typeof ring.list === 'function' ? ring.list() : [];
+    const cps = ring && typeof ring.listCheckpoints === 'function' ? ring.listCheckpoints() : [];
+    const latest = list.length ? list[list.length - 1].time : null;
+    const key = `${list.length}|${latest}|${cps.map((c) => c.name).join(',')}`;
+    if (key === rewindUiKey) return;
+    rewindUiKey = key;
+    refreshRewindUI();
+  }
 
   function uiTick() {
     if (destroyed) return;
@@ -1126,6 +1353,9 @@ export function initLearnUI(ctx) {
     if (session) {
       try { refreshLab(); } catch (_) { /* never break the tick */ }
     }
+    // M8: keep the rewind timeline/checkpoint chips fresh — snapshots are
+    // captured via onStep between ticks, so poll the ring signature here.
+    try { maybeRefreshRewindUI(); } catch (_) { /* ignore */ }
     try { refreshEquationCard(); } catch (_) { /* ignore */ }
     try { refreshTelemetry(); } catch (_) { /* ignore */ }
   }
@@ -1196,9 +1426,13 @@ export function initLearnUI(ctx) {
     shareExperiment,
     applyExperiment,
     applyFromHash,
+    attachRestoredLab,
+    validateShareState,
     frameTick,
     destroy,
     get lastSimDt() { return lastSimDt; },
+    get activeLabId() { return activeLabId; },
+    get session() { return session; },
   };
 }
 
