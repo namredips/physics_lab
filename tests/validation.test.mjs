@@ -116,6 +116,22 @@ test('H1: decoder rejects coincident bodies only at zero softening', () => {
   assert.ok(apart, 'separated + softening 0 accepted');
 });
 
+test('H1 residual: decoder rejects coincident bodies when softening is omitted (effective 0)', () => {
+  const a = goodBody({ id: 1, pos: [10, 0, 0] });
+  const b = goodBody({ id: 2, type: 'planet', mass: 1, radius: 2, pos: [10, 0, 0] });
+  // Omitted softening defaults to 0 on apply/restore, so decode must apply
+  // the same coincident-body singularity check as explicit softening: 0.
+  assert.equal(
+    decodeExperiment(b64urlJson({ v: 1, bodies: [a, b] })), null,
+    'coincident + softening omitted rejected',
+  );
+  const apart = decodeExperiment(b64urlJson({
+    v: 1, bodies: [a, { ...b, pos: [11, 0, 0] }],
+  }));
+  assert.ok(apart && apart.bodies.length === 2, 'separated + softening omitted accepted');
+  assert.equal(apart.softening, undefined, 'omitted softening stays omitted on success');
+});
+
 test('H1: engine addBody rejects prototype keys and clamps unsafe specs', () => {
   const e = createEngine();
   const body = e.addBody({

@@ -511,3 +511,85 @@ test('L4: opening a lab syncs Physics panel sliders to engine values', () => {
     `G slider synced: ${document.getElementById('in-G').value}`);
   ctx.learn.destroy();
 });
+
+// ---------------------------------------------------------------------------
+// Residual: timescale readout must follow ui.js's slider->scale mapping
+// (sliderToScale(v) = 2^((clamp(v,0,4)-1)*2), slider 2 -> Speed 4x, not the
+// raw slider value). syncPhysicsSlidersFromEngine ran on every openLab and
+// every 250 ms uiTick and overwrote #in-timescale-val with `Speed ${v}x`.
+// ---------------------------------------------------------------------------
+
+test('Residual: timescale readout stays Speed 4x (slider 2) across openLab and uiTick', () => {
+  const document = buildPage();
+  const ctx = makeContext(document);
+  try {
+    const tsEl = document.getElementById('in-timescale');
+    const tsOut = document.getElementById('in-timescale-val');
+    tsEl.value = '2';
+    tsOut.textContent = 'Speed 4×';
+    ctx.learn.openLab('keplers-laws');
+    assert.equal(tsOut.textContent, 'Speed 4×',
+      `openLab must not corrupt readout: ${tsOut.textContent}`);
+    assert.equal(String(tsEl.value), '2', 'slider position untouched by sync');
+    // Every 250 ms uiTick routes through refreshLab -> sync...; drive it twice.
+    ctx.learn.evaluateLab();
+    assert.equal(tsOut.textContent, 'Speed 4×', 'uiTick 1 preserves Speed 4×');
+    ctx.learn.evaluateLab();
+    assert.equal(tsOut.textContent, 'Speed 4×', 'uiTick 2 preserves Speed 4×');
+    assert.notEqual(tsOut.textContent, 'Speed 2×', 'never flips to raw slider value');
+  } finally { ctx.learn.destroy(); }
+});
+
+test('Residual: timescale sync prefers ui.getTimescale() when provided', () => {
+  const document = buildPage();
+  const ctx = makeContext(document);
+  try {
+    ctx.ui.getTimescale = () => 8;
+    const tsOut = document.getElementById('in-timescale-val');
+    document.getElementById('in-timescale').value = '2';
+    tsOut.textContent = 'Speed 4×';
+    ctx.learn.openLab('keplers-laws');
+    assert.equal(tsOut.textContent, 'Speed 8×',
+      `ui-owned scale wins: ${tsOut.textContent}`);
+  } finally { ctx.learn.destroy(); }
+});
+
+// ---------------------------------------------------------------------------
+// Residual: generic equation card arithmetic must match its printed formula.
+// With comparable masses (M=1000, m=500, r=100, G=60) the old card printed
+// G·M (60000) beside G·(M+m) results (90000): g=9, v_circ=30, eps=-450.
+// ---------------------------------------------------------------------------
+
+test('Residual: generic equations print G·(M+m) matching the computed RHS (comparable masses)', () => {
+  const document = buildPage();
+  const ctx = makeContext(document);
+  try {
+    ctx.engine.G = 60;
+    ctx.engine.clear?.();
+    ctx.engine.addBody({
+      id: 'primary-eq', name: 'Primary', type: 'star', mass: 1000, radius: 12,
+      pos: [0, 0, 0], vel: [0, 0, 0],
+    });
+    ctx.engine.addBody({
+      id: 'companion-eq', name: 'Companion', type: 'planet', mass: 500, radius: 4,
+      pos: [100, 0, 0], vel: [0, 0, 30],
+    });
+    ctx.renderer.selectedId = 'companion-eq';
+    ctx.ui.state.selectedId = 'companion-eq';
+    ctx.learn.setEquationBody('companion-eq');
+    const html = document.getElementById('equation-inspector').innerHTML;
+    // Combined mass is printed in every formula row.
+    assert.ok(html.includes('(1000 + 500.0)'), `combined mass printed: ${html.slice(0, 400)}`);
+    assert.ok(html.includes('G·(M + m)'), 'formula uses combined mass');
+    // Arithmetic equality: 60*(1000+500)/100^2 = 9; sqrt(60*1500/100) = 30;
+    // 30^2/2 - 60*1500/100 = -450; T = 2pi*sqrt(100^3/90000) = 20.94.
+    // (fmt() renders 100.0 / 450.0 / -450.0 / 9.00 — match its exact output.)
+    assert.ok(html.includes('60.00 × (1000 + 500.0) / 100.0² = 9.00'), 'g substitution equals RHS');
+    assert.ok(html.includes('√(60.00 × (1000 + 500.0) / 100.0) = 30.00'), 'v_circ substitution equals RHS');
+    assert.ok(html.includes('450.0 − 900.0 = -450.0'), 'energy substitution equals RHS');
+    assert.ok(html.includes('2π√(100.0³ / (60.00 × (1000 + 500.0))) = 20.94'), 'period substitution equals RHS');
+    // The old single-body prints must be gone.
+    assert.ok(!html.includes('G·M /'), 'no primary-only G·M in g formula');
+    assert.ok(!html.includes('60.00 × 1000'), 'no primary-only substitution');
+  } finally { ctx.learn.destroy(); }
+});

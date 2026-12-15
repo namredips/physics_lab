@@ -72,6 +72,15 @@ function fmt(v) {
   return v.toFixed(3);
 }
 
+// Mirrors ui.js fmtNum() (2 decimals, en-US grouping) so the timescale
+// readout learn-ui writes is byte-identical to what ui.js itself prints.
+function fmtScale(v) {
+  if (!Number.isFinite(v)) return '—';
+  const a = Math.abs(v);
+  if (a !== 0 && (a >= 1e6 || a < 0.01)) return v.toExponential(2);
+  return Number(v.toFixed(2)).toLocaleString('en-US');
+}
+
 function bodyById(bodies, id) {
   if (id == null || !Array.isArray(bodies)) return null;
   return bodies.find((b) => b && String(b.id) === String(id)) || null;
@@ -160,9 +169,15 @@ export function initLearnUI(ctx) {
     const speed = el && Number.isFinite(el.speed) ? el.speed
       : (body && Array.isArray(body.vel) ? Math.hypot(body.vel[0], body.vel[1], body.vel[2]) : null);
     const M = primary ? primary.mass : null;
+    const m = body && Number.isFinite(body.mass) ? body.mass : null;
     // L2: mu includes BOTH masses (as computeOrbitalElements does); the old
     // G*M_primary-only mu understated g, v_circ and the period.
     const mu = Number.isFinite(M) && body && Number.isFinite(body.mass) ? G * (M + body.mass) : null;
+    // Printed formulas must substitute the SAME combined mass the RHS was
+    // computed from: printing G·M (primary only) beside a G·(M+m) result
+    // makes the arithmetic visibly disagree whenever m ~ M.
+    const combinedText = Number.isFinite(M) && m != null ? `(${fmt(M)} + ${fmt(m)})` : fmt(M);
+    const muText = `${fmt(G)} × ${combinedText}`;
     const vCirc = mu && r ? Math.sqrt(mu / r) : null;
     const vRatio = vCirc && speed != null ? speed / vCirc : null;
     const row = (heading, rendered, intuition, units) => ({
@@ -171,19 +186,19 @@ export function initLearnUI(ctx) {
     return [
       row(
         "Newton's law of gravity",
-        `g = G·M / r² = ${fmt(G)} × ${fmt(M)} / ${fmt(r)}² = ${fmt(mu && r ? mu / (r * r) : null)} sim-u/s²`,
+        `g = G·(M + m) / r² = ${muText} / ${fmt(r)}² = ${fmt(mu && r ? mu / (r * r) : null)} sim-u/s²`,
         'Gravity weakens with the square of distance: double the separation and the pull drops to a quarter.',
         { g: 'sim-u/s²', r: 'sim-u' },
       ),
       row(
         'Circular orbital speed',
-        `v_circ = √(G·M / r) = √(${fmt(G)} × ${fmt(M)} / ${fmt(r)}) = ${fmt(vCirc)} sim-u/s`,
+        `v_circ = √(G·(M + m) / r) = √(${muText} / ${fmt(r)}) = ${fmt(vCirc)} sim-u/s`,
         'A circular orbit is a permanent fall: sideways speed exactly bent by gravity.',
         { vCirc: 'sim-u/s' },
       ),
       row(
         'Orbital energy',
-        `ε = v²/2 − G·M/r = ${fmt(speed != null ? speed * speed / 2 : null)} − ${fmt(mu && r ? mu / r : null)} = ${fmt(el && Number.isFinite(el.specificEnergy) ? el.specificEnergy : null)}${el ? ` (${el.classification})` : ''}`,
+        `ε = v²/2 − G·(M + m)/r = ${fmt(speed != null ? speed * speed / 2 : null)} − ${fmt(mu && r ? mu / r : null)} = ${fmt(el && Number.isFinite(el.specificEnergy) ? el.specificEnergy : null)}${el ? ` (${el.classification})` : ''}`,
         'Negative ε stays bound; zero is the escape knife-edge; positive coasts away forever.',
         { ε: 'sim-u²/s²' },
       ),
@@ -191,7 +206,7 @@ export function initLearnUI(ctx) {
         "Kepler's third law",
         (!el || !(el.a > 0) || !Number.isFinite(el.a) || !el.bound)
           ? `T = — (unbound) (a = ${fmt(el && Number.isFinite(el.a) ? el.a : null)} sim-u)`
-          : `T = 2π√(a³ / (G·M)) = ${fmt(mu ? 2 * Math.PI * Math.sqrt((el.a ** 3) / Math.max(mu, 1e-12)) : null)} sim-s (a = ${fmt(el.a)} sim-u)`,
+          : `T = 2π√(a³ / (G·(M + m))) = 2π√(${fmt(el.a)}³ / (${muText})) = ${fmt(mu ? 2 * Math.PI * Math.sqrt((el.a ** 3) / Math.max(mu, 1e-12)) : null)} sim-s (a = ${fmt(el.a)} sim-u)`,
         'Period² grows with a³ — measure the orbit size and you know its clock.',
         { T: 'sim-s', a: 'sim-u' },
       ),
@@ -1296,7 +1311,8 @@ export function initLearnUI(ctx) {
   // L4: push live engine parameters into the Physics panel sliders (+
   // readouts). ui.js owns the same elements; writing value + dispatching
   // input lets its handlers/readouts update exactly once. Timescale is
-  // ui-owned: only the <output> label reflects engine excursions.
+  // ui-owned: ui.js maps slider position -> scale and formats the readout,
+  // so learn-ui must never write the raw slider value as the label.
   function syncPhysicsSlidersFromEngine() {
     const syncOne = (id, value) => {
       const el = $(id);
@@ -1311,9 +1327,23 @@ export function initLearnUI(ctx) {
     syncOne('in-theta', engine.theta);
     const tsEl = $('in-timescale');
     const tsOut = $('in-timescale-val');
-    if (tsEl && tsOut && tsEl.value !== tsOut.textContent) {
-      // Readout only; the slider position itself is ui state (speed scale).
-      try { tsOut.textContent = `Speed ${tsEl.value}×`; } catch (_) { /* ignore */ }
+    if (tsEl && tsOut) {
+      // Readout only; the slider position itself is ui state. ui.js owns
+      // this label: sliderToScale(v) = 2^((clamp(v,0,4)-1)*2) (slider 2 ->
+      // Speed 4x) formatted via its fmtNum. Prefer ui's exact scale when
+      // reachable; otherwise re-derive the identical mapping from the
+      // slider position. Writing `Speed ${tsEl.value}x` here corrupted the
+      // readout to "Speed 2x" on every openLab / 250 ms uiTick.
+      const rawV = Number(tsEl.value);
+      const sliderV = Number.isFinite(rawV) ? rawV : 1;
+      const fromUi = ui && typeof ui.getTimescale === 'function' ? ui.getTimescale() : null;
+      const scale = Number.isFinite(fromUi) && fromUi > 0
+        ? fromUi
+        : Math.pow(2, (Math.min(4, Math.max(0, sliderV)) - 1) * 2);
+      const label = `Speed ${fmtScale(scale)}×`;
+      if (tsOut.textContent !== label) {
+        try { tsOut.textContent = label; } catch (_) { /* ignore */ }
+      }
     }
   }
 

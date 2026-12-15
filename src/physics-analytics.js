@@ -1980,8 +1980,11 @@ export function decodeExperiment(input) {
       if (!db) return null;
       bodies.push(db);
     }
-    // Coincident pairs are only degenerate at zero softening (H1).
-    const softForBodies = raw.softening !== undefined ? raw.softening : null;
+    // Coincident pairs are only degenerate at zero softening (H1). An
+    // omitted softening defaults to 0 when applied (applyExperiment /
+    // restoreState), so the singularity check must run in that case too —
+    // decode must never accept what apply would reject.
+    const softForBodies = raw.softening !== undefined ? raw.softening : 0;
     if (softForBodies === 0 && bodiesCoincide(bodies)) return null;
     out.bodies = bodies;
   }
